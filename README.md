@@ -46,9 +46,24 @@ run `agentdeck` and every agent is still there.
 
 ### Central prompt
 
+The prompt always shows which agent you're working with:
+
+```
+api ❯ fix the failing test in auth_test.go      ← goes to api
+api ❯ @web                                      ← switch to web
+web ❯ now add the login page                    ← goes to web
+```
+
+Ways to switch agents (the prompt updates live, and anything half-typed is kept):
+
+- `@web` on its own line, or `/to web` (also `@2` by number, or a prefix like `@we`)
+- `/to` with no name lists the agents
+- **Alt-.** / **Alt-,** (or `Ctrl-b n`) moves to the next / previous agent
+- click an agent's pane
+
 | You type | What happens |
 |---|---|
-| `some text` | sends to the **current target** (◆ on its border; click a pane to retarget) |
+| `some text` | sends to the agent shown in the prompt (also marked ◆ on its border) |
 | `@api some text` | sends to one agent (name, unique prefix, or number) |
 | `@api,web some text` | sends to several agents |
 | `@all some text` | broadcasts to every agent |
@@ -69,7 +84,7 @@ Tab completes commands and `@names`.
 
 - **Click** any agent pane to type into it directly, like a normal Claude session. It also becomes the prompt's target.
 - **Alt-p** (or `Ctrl-b g`) jumps back to the central prompt.
-- **Alt-1…9** jumps to agent N.
+- **Alt-1…9** jumps to agent N. **Alt-. / Alt-,** cycle the prompt's agent.
 - **Ctrl-b z** zooms the current pane. **Scroll wheel** scrolls back through the pane's history.
 
 > On macOS Terminal/iTerm, Alt shortcuts need "Use Option as Meta key"

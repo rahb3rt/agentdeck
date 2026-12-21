@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -254,11 +255,11 @@ HELP = """\
   @all text             → every agent
 \033[1mManage\033[0m
   /new [name] [dir] [:: prompt]   start an agent     /kill name    close one
-  /to name     set target          /ls     list           /zoom name   fullscreen toggle
+  /to name     set target (or @name)         /ls     list           /zoom name   fullscreen toggle
   /stop name   send Esc (interrupt)                       /keys name K…  raw tmux keys
   /layout      re-grid             /detach (or Ctrl-D)    /shutdown    kill everything
 \033[1mKeys\033[0m  click a pane to type in it directly · Alt-p or Ctrl-b g → back to this prompt
-      Alt-1..9 → jump to agent · Ctrl-b z → zoom pane · scroll wheel → scrollback"""
+      Alt-. / Alt-, (or Ctrl-b n) → next/prev target · Alt-1..9 → jump to agent · Ctrl-b z → zoom pane · scroll wheel → scrollback"""
 
 COLORS = {"working": "33", "needs you": "35;1", "idle": "32", "exited": "90", "starting": "36"}
 
@@ -266,8 +267,10 @@ COLORS = {"working": "33", "needs you": "35;1", "idle": "32", "exited": "90", "s
 class Console:
     def __init__(self):
         self.lock = threading.Lock()
-        self.prompt = "\033[1;36m❯\033[0m "
-        self.prompt_plain = "❯ "
+        self.prompt = "❯ "
+        self.shown_target = None   # target baked into the prompt currently on screen
+        self.pending = ""          # half-typed text to restore after a prompt refresh
+        self.refreshing = False
         self.status = {}
         self.last_active = None
         self.reading = False
@@ -281,10 +284,32 @@ class Console:
                 buf = readline.get_line_buffer().rstrip("\r\n")
                 if buf == self.last_line:  # libedit keeps the previous line until a keypress
                     buf = ""
-                sys.stdout.write("\r\033[K" + msg + "\n" + self.prompt + buf)
+                shown = self.prompt.replace("\001", "").replace("\002", "")
+                sys.stdout.write("\r\033[K" + msg + "\n" + shown + buf)
             else:
                 sys.stdout.write(msg + "\n")
             sys.stdout.flush()
+
+    def make_prompt(self):
+        """`api ❯ ` — the agent plain text will go to. \001/\002 hide colour codes
+        from readline's width maths so cursor movement stays right."""
+        self.shown_target = wopt("@target")
+        name = wopt("@target_name") if self.shown_target else ""
+        if not name:
+            return "\001\033[2m\002(no agent)\001\033[0m\002 \001\033[1;36m\002❯\001\033[0m\002 "
+        return f"\001\033[1;36m\002{name}\001\033[0m\002 \001\033[1;36m\002❯\001\033[0m\002 "
+
+    def refresh_prompt(self):
+        """Target changed while you were at the prompt: interrupt input() and
+        redraw it with the new agent name, keeping anything half-typed."""
+        import readline
+        with self.lock:
+            if not self.reading or self.refreshing:
+                return
+            buf = readline.get_line_buffer().rstrip("\r\n")
+            self.pending = "" if buf == self.last_line else buf
+            self.refreshing = True
+        os.kill(os.getpid(), signal.SIGINT)
 
     def watch(self):
         while True:
@@ -306,6 +331,10 @@ class Console:
         target = wopt("@target")
         if target and not any(p["pane_id"] == target for p in al):
             set_target(al[0]["pane_id"] if al else "")
+        elif not target and al:
+            set_target(al[0]["pane_id"])
+        if self.reading and wopt("@target") != self.shown_target:
+            self.refresh_prompt()
 
         counts = {}
         live = set()
@@ -393,7 +422,9 @@ class Console:
                     name = args[0]
             n = add_agent(name, directory, prompt.strip() or None)
             self.emit(f"\033[36m+ {n}\033[0m")
-        elif cmd in ("to", "target"):
+        elif cmd in ("to", "target", "use"):
+            if not rest:
+                return self.command("ls", "")
             p = self.targets(rest)[0]
             set_target(p["pane_id"])
             self.emit(f"target → {p['@agent_name']}")
@@ -437,7 +468,7 @@ class Console:
         names = [p["@agent_name"] for p in agents()] if state == 0 or not hasattr(self, "_c") else None
         if state == 0:
             buf = readline.get_line_buffer()
-            cmds = ["/new", "/to", "/ls", "/kill", "/stop", "/keys", "/zoom", "/layout", "/detach",
+            cmds = ["/new", "/to", "/use", "/ls", "/kill", "/stop", "/keys", "/zoom", "/layout", "/detach",
                     "/shutdown", "/help"]
             if text.startswith("@"):
                 opts = ["@all"] + [f"@{n}" for n in names]
@@ -461,13 +492,24 @@ class Console:
             readline.read_history_file(hist)
         except OSError:
             pass
+        def restore(text):
+            # libedit ignores readline's pre-input/startup hooks, so retype the
+            # text into our own pane once the new prompt is up.
+            time.sleep(0.15)
+            tmux("send-keys", "-t", os.environ.get("TMUX_PANE", ""), "-l", "--", text)
         threading.Thread(target=self.watch, daemon=True).start()
         print("\033[1magentdeck\033[0m — type /help.  Click any agent to type into it directly; "
               "Alt-p or Ctrl-b g brings you back here.")
         while True:
             try:
-                self.reading = True
-                line = input(self.prompt)
+                prompt = self.make_prompt()
+                if self.pending:
+                    threading.Thread(target=restore, args=(self.pending,), daemon=True).start()
+                    self.pending = ""
+                with self.lock:
+                    self.prompt = prompt
+                    self.reading = True
+                line = input(prompt)
                 self.reading = False
                 self.last_line = line
             except EOFError:
@@ -477,7 +519,13 @@ class Console:
                 continue
             except KeyboardInterrupt:
                 self.reading = False
-                print()
+                if self.refreshing:  # our own redraw, not the user's Ctrl-C
+                    self.refreshing = False
+                    sys.stdout.write("\r\033[K")
+                    sys.stdout.flush()
+                else:
+                    self.pending = ""
+                    print()
                 continue
             try:
                 readline.write_history_file(hist)
@@ -520,6 +568,9 @@ def start(specs):
             tmux("set-hook", "-g", h, hook)
         for i in range(1, 10):
             tmux("bind-key", "-n", f"M-{i}", "run-shell", "-b", f"{me} _focus {i}")
+        tmux("bind-key", "-n", "M-.", "run-shell", "-b", f"{me} _cycle 1")
+        tmux("bind-key", "-n", "M-,", "run-shell", "-b", f"{me} _cycle -1")
+        tmux("bind-key", "n", "run-shell", "-b", f"{me} _cycle 1")
     for s in specs:
         name, directory = parse_spec(s)
         print(f"+ {add_agent(name, directory)}")
@@ -542,6 +593,13 @@ def main():
     elif sub == "_relayout":
         time.sleep(0.1)
         relayout()
+    elif sub == "_cycle":
+        al = agents()
+        if al:
+            ids = [p["pane_id"] for p in al]
+            cur = wopt("@target")
+            i = (ids.index(cur) + int(argv[1])) % len(ids) if cur in ids else 0
+            set_target(ids[i])
     elif sub == "_focus":
         p = resolve(argv[1])
         if p:
