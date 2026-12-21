@@ -26,7 +26,7 @@ built on tmux, so nothing is screen-scraped or re-rendered. agentdeck adds:
 ## Install
 
 ```sh
-git clone <this repo> ~/Github/agentdeck
+git clone https://github.com/rahb3rt/agentdeck.git ~/Github/agentdeck
 ~/Github/agentdeck/install.sh        # links ~/.local/bin/agentdeck, installs tmux if missing
 ```
 
