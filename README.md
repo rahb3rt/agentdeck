@@ -44,8 +44,9 @@ To uninstall, run `./install.sh --uninstall`.
 agentdeck ~/Github/api ~/Github/web      # start with two agents (named after their folders)
 agentdeck tix-1423=~/Github/api          # NAME=DIR to choose the name
 agentdeck -a codex ~/Github/web          # start agents with another CLI
-agentdeck                                # re-attach to a running deck (or start an empty one)
-agentdeck new                            # close the running deck and start a fresh one
+agentdeck                                # start a deck; if one is already running it asks: attach or start fresh?
+agentdeck new                            # close the running deck and start a fresh one (no question)
+agentdeck attach                         # reattach to the running deck (no question)
 agentdeck restore                        # bring back the last deck you closed
 ```
 
@@ -91,6 +92,7 @@ Ways to switch agents (the prompt updates live, and anything half-typed is kept)
 | `/kill api` | closes an agent |
 | `/keys api Down Enter` | sends raw tmux keys |
 | `/detach` or `Ctrl-D` | leaves the deck running in the background |
+| `/fresh` | closes all agents, keeping the deck open and empty (saved; `/restore 1` undoes) |
 | `/exit` (or `/quit`) | closes everything; the deck is saved first. It asks again if an agent is still working |
 
 Tab completes commands and `@names`.
@@ -100,6 +102,9 @@ Up arrow recalls earlier prompts you typed. They're saved in `~/.agentdeck_histo
 ### Closing, starting fresh, and resuming
 
 - `/exit` closes every agent and the deck. Next time, `agentdeck` starts a fresh, empty deck.
+- `/fresh` closes every agent but keeps the deck open and empty, ready for new work.
+- If you run `agentdeck` while a deck is still running in the background (after `/detach`, Ctrl-D or closing the terminal), it lists the agents and asks: **[a]** attach, **[n]** start fresh, or **[q]** quit.
+- Starting fresh never loses anything: the old agents are saved first, and `/restore 1` brings them back.
 - Every deck is saved as you go to `~/.agentdeck/decks/`. That includes each agent's name, folder, CLI and Claude session ID.
 - `/restore` (or `agentdeck decks`) lists saved decks. `/restore 1` (or `agentdeck restore`) brings one back, and each Claude agent resumes its exact conversation via `claude --resume <id>`. Codex agents use `codex resume --last`.
 - To reopen a single older conversation, use `/resume api ~/Github/api` for Claude's picker, or `/continue` for the latest conversation in that folder.

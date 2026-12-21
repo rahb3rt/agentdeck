@@ -15,6 +15,7 @@ Usage:
   agentdeck send NAME|all TEXT   send a prompt from any shell
   agentdeck ls                   list agents and their status
   agentdeck new [AGENT ...]      close any running deck and start a fresh one
+  agentdeck attach               reattach to the running deck without asking
   agentdeck exit                 close everything (the deck is saved first)
   agentdeck chats [SEARCH] [--all]  list Claude/Codex chats (● = open in the deck)
   agentdeck open ID [NAME]       reopen a chat (id prefix from `chats`) in the deck
@@ -712,6 +713,42 @@ def shutdown():
     tmux("kill-server")
 
 
+def new_deck_id():
+    tmux("set-option", "-t", SESSION, "@deck_id", time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}")
+
+
+def clear_deck():
+    """Save the current agents as a deck, close them, and keep going with an
+    empty deck (same window, fresh id)."""
+    al = agents()
+    save_deck()
+    for p in al:
+        tmux("kill-pane", "-t", p["pane_id"])
+    new_deck_id()
+    set_target("")
+    relayout()
+    return [p["@agent_name"] for p in al]
+
+
+def ask_running_deck():
+    """`agentdeck` found a deck still running: attach, or start fresh?"""
+    al = agents()
+    names = ", ".join(p["@agent_name"] for p in al) or "no agents"
+    busy = [p["@agent_name"] for p in al if p["@status"] in ("working", "needs you")]
+    print(f"\033[1magentdeck is already running\033[0m — {len(al)} agent(s): {names}")
+    if busy:
+        print(f"\033[33m  still working: {', '.join(busy)}\033[0m")
+    print("  [a] attach to it   [n] start fresh (closes these; /restore brings them back)   [q] quit")
+    try:
+        c = input("choice [a]: ").strip().lower()[:1] or "a"
+    except (EOFError, KeyboardInterrupt):
+        print()
+        sys.exit(0)
+    if c == "q":
+        sys.exit(0)
+    return c == "n"
+
+
 def set_target(pane_id):
     name = tmux("display-message", "-p", "-t", pane_id, "#{@agent_name}") if pane_id else ""
     wopt("@target", pane_id or "")
@@ -777,6 +814,7 @@ HELP = """\
   /to name     set target (or @name)         /ls     list           /zoom name   fullscreen toggle
   /stop name   send Esc (interrupt)                       /keys name K…  raw tmux keys
   /layout      re-grid      /detach (or Ctrl-D) keep running in background
+  /fresh       close all agents, keep the deck open & empty (saved — /restore 1 undoes)
   /exit        close everything (saved — /restore or `agentdeck restore` brings it back)
 \033[1mKeys\033[0m  click a pane to type in it directly · Alt-p or Ctrl-b g → back to this prompt
       Alt-. / Alt-, (or Ctrl-b n) → next/prev target · Alt-1..9 → jump to agent · Ctrl-b z → zoom pane · scroll wheel → scrollback"""
@@ -906,7 +944,7 @@ class Console:
 
     def run(self, line):
         line = line.strip()
-        if not line.startswith(("/exit", "/quit", "/q", "/shutdown")):
+        if not line.startswith(("/exit", "/quit", "/q", "/shutdown", "/fresh", "/reset", "/clear")):
             self.confirm_exit = False
         if not line:
             return
@@ -1024,6 +1062,15 @@ class Console:
             relayout()
         elif cmd == "detach":
             tmux("detach-client")
+        elif cmd in ("fresh", "reset", "clear"):
+            busy = [p["@agent_name"] for p in agents() if p["@status"] in ("working", "needs you")]
+            if busy and not self.confirm_exit:
+                self.confirm_exit = True
+                self.emit(f"\033[33m{', '.join(busy)} still running — /fresh again to close anyway\033[0m")
+                return
+            closed = clear_deck()
+            self.emit(f"\033[36mfresh deck\033[0m — closed {', '.join(closed) or 'nothing'}"
+                      + ("  (saved: /restore 1 brings them back)" if closed else ""))
         elif cmd in ("exit", "quit", "q", "shutdown"):
             busy = [p["@agent_name"] for p in agents() if p["@status"] in ("working", "needs you")]
             if busy and not self.confirm_exit:
@@ -1041,7 +1088,7 @@ class Console:
         if state == 0:
             buf = readline.get_line_buffer()
             cmds = ["/chats", "/open", "/new", "/handoff", "/agents", "/resume", "/continue", "/restore", "/to", "/use", "/ls", "/kill", "/stop",
-                    "/keys", "/zoom", "/layout", "/detach", "/exit", "/help"]
+                    "/keys", "/zoom", "/layout", "/detach", "/fresh", "/exit", "/help"]
             words = buf.split()
             prev = words[-1] if buf.endswith(" ") and words else (words[-2] if len(words) > 1 else "")
             if text.startswith("@"):
@@ -1149,6 +1196,10 @@ def start(specs, restore=None, chat=None):
     kinds, default = load_kinds()
     if not shutil.which(kinds[default]["cmd"].split()[0]):
         sys.exit(f"agentdeck can't find `{kinds[default]['cmd']}` on PATH")
+    if (running() and not specs and not restore and not chat and sys.stdin.isatty()
+            and not os.environ.get("AGENTDECK_NO_ATTACH") and not os.environ.get("AGENTDECK_ATTACH")):
+        if ask_running_deck():
+            shutdown()
     if not running():
         size = shutil.get_terminal_size((200, 50))
         console = f"while true; do {shlex.quote(sys.executable)} {shlex.quote(SELF)} _console; sleep 1; done"
@@ -1156,8 +1207,7 @@ def start(specs, restore=None, chat=None):
                    "-y", str(size.lines - 1), "-c", os.getcwd(), "-P", "-F", "#{pane_id}",
                    "sh", "-c", console, check=True)
         tmux("set-option", "-p", "-t", pid, "@role", "control")
-        tmux("set-option", "-t", SESSION, "@deck_id",
-             time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}")
+        new_deck_id()
         me = f"AGENTDECK_SOCKET={shlex.quote(SOCKET)} {shlex.quote(sys.executable)} {shlex.quote(SELF)}"
         hook = f"run-shell -b {shlex.quote(me + ' _relayout')}"
         for h in ("client-resized", "after-kill-pane", "pane-exited"):
@@ -1266,7 +1316,10 @@ def main():
         if running():
             shutdown()
             print("agentdeck closed (saved — `agentdeck restore` brings it back)")
-    elif sub == "new":  # always a fresh deck: close (and save) any running one first
+    elif sub == "attach":
+        os.environ["AGENTDECK_ATTACH"] = "1"
+        start([])
+    elif sub in ("new", "fresh", "--fresh"):  # always a fresh deck: close (and save) any running one first
         if running():
             shutdown()
         start(argv[1:])
