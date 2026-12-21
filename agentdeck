@@ -16,6 +16,8 @@ Usage:
   agentdeck ls                   list agents and their status
   agentdeck new [AGENT ...]      close any running deck and start a fresh one
   agentdeck exit                 close everything (the deck is saved first)
+  agentdeck chats [SEARCH] [--all]  list Claude/Codex chats (● = open in the deck)
+  agentdeck open ID [NAME]       reopen a chat (id prefix from `chats`) in the deck
   agentdeck decks                list saved decks
   agentdeck restore [N]          bring back saved deck N (default: the latest),
                                  each agent resuming its own Claude conversation
@@ -188,7 +190,8 @@ def relayout():
 KINDS = {
     "claude": {"cmd": "claude", "prompt": "{prompt}", "session": "--session-id {sid} -n {name}",
                "resume": "--resume {sid}", "continue": "--continue", "picker": "--resume"},
-    "codex": {"cmd": "codex", "prompt": "{prompt}", "continue": "resume --last", "picker": "resume"},
+    "codex": {"cmd": "codex", "prompt": "{prompt}", "resume": "resume {sid}", "continue": "resume --last",
+              "picker": "resume"},
     "gemini": {"cmd": "gemini", "prompt": "-i {prompt}"},
     "aider": {"cmd": "aider", "prompt": None, "working": r"Waiting for|Thinking|tokens/s",
               "ask": r"\(Y\)es/\(N\)o|\[Yes\]"},
@@ -238,7 +241,7 @@ def build_command(kind, name, prompt=None, resume=None):
         if prompt:
             args.append(q(prompt))
         prompt = None
-    elif resume != "continue" and k.get("resume") and transcript_exists(resume):
+    elif resume != "continue" and k.get("resume") and (kind != "claude" or transcript_exists(resume)):
         sid = resume
         args.append(k["resume"].format(sid=q(resume)))
     elif k.get("continue"):
@@ -314,6 +317,220 @@ def add_agent(name=None, directory=None, prompt=None, resume=None, kind=None):
     if not wopt("@target"):
         set_target(pid)
     return name
+
+
+# ── chats: every Claude / Codex conversation on this machine ─────────────────
+
+CODEX_HOME = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
+
+
+def _head_tail(path, head=65536, tail=524288):
+    """Transcripts can be 100MB+; only the ends matter for listing."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        h = f.read(head)
+        if size > head + tail:
+            f.seek(size - tail)
+        t = f.read() if size > head else b""
+    lines = lambda b: [l for l in b.decode("utf-8", "replace").splitlines() if l.startswith("{")]
+    return lines(h), lines(t)
+
+
+def _jl(line):
+    try:
+        return json.loads(line)
+    except ValueError:
+        return {}
+
+
+def _first_text(content):
+    if isinstance(content, str):
+        return content
+    for c in content or []:
+        if isinstance(c, dict) and c.get("type") in ("text", "input_text") and c.get("text", "").strip():
+            return c["text"]
+    return ""
+
+
+def _clean(t):
+    t = re.sub(r"<[^>]+>[^<]*</[^>]+>", " ", t or "")  # drop <command-…>/<system-reminder> blocks
+    return " ".join(t.split())[:200]
+
+
+def claude_chats():
+    out = []
+    for f in glob.glob(os.path.join(CLAUDE_PROJECTS, "*", "*.jsonl")):
+        try:
+            head, tail = _head_tail(f)
+        except OSError:
+            continue
+        cwd = first = title = last = ""
+        for l in head:
+            e = _jl(l)
+            cwd = cwd or e.get("cwd", "")
+            if not first and e.get("type") == "user" and not e.get("isMeta"):
+                first = _clean(_first_text((e.get("message") or {}).get("content")))
+            if cwd and first:
+                break
+        for l in reversed(tail or head):
+            if not title and '"ai-title"' in l:
+                title = _jl(l).get("aiTitle", "")
+            elif not last and '"last-prompt"' in l:
+                last = _clean(_jl(l).get("lastPrompt", ""))
+            if title and last:
+                break
+        if not (title or first or last):
+            continue
+        out.append({"kind": "claude", "id": os.path.basename(f)[:-6], "cwd": cwd,
+                    "title": title or first or last, "last": last or first,
+                    "updated": os.path.getmtime(f), "size": os.path.getsize(f)})
+    return out
+
+
+def codex_chats():
+    names = {}
+    idx = os.path.join(CODEX_HOME, "session_index.jsonl")
+    if os.path.exists(idx):
+        with open(idx) as f:
+            for l in f:
+                e = _jl(l)
+                if e.get("id") and e.get("thread_name"):
+                    names[e["id"]] = e["thread_name"]
+    out = []
+    for f in glob.glob(os.path.join(CODEX_HOME, "sessions", "**", "*.jsonl"), recursive=True):
+        m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$", f)
+        if not m:
+            continue
+        sid = m.group(1)
+        try:
+            head, tail = _head_tail(f)
+        except OSError:
+            continue
+        cwd = first = ""
+        for l in head:
+            e = _jl(l)
+            pl = e.get("payload") or {}
+            cwd = cwd or pl.get("cwd", "")
+            if not first and pl.get("role") == "user":
+                t = _first_text(pl.get("content"))
+                if t and not t.lstrip().startswith("<"):
+                    first = _clean(t)
+            if cwd and first:
+                break
+        title = names.get(sid) or first
+        if not title:
+            continue
+        out.append({"kind": "codex", "id": sid, "cwd": cwd, "title": title, "last": first,
+                    "updated": os.path.getmtime(f), "size": os.path.getsize(f)})
+    return out
+
+
+def all_chats():
+    chats = claude_chats() + codex_chats()
+    return sorted(chats, key=lambda c: c["updated"], reverse=True)
+
+
+def filter_chats(chats, query):
+    words = (query or "").lower().split()
+    if not words:
+        return chats
+    hay = lambda c: f"{c['title']} {c['last']} {c['cwd']} {c['kind']} {c['id']}".lower()
+    return [c for c in chats if all(w in hay(c) for w in words)]
+
+
+def short_path(p):
+    home = os.path.expanduser("~")
+    return "~" + p[len(home):] if p.startswith(home) else p
+
+
+def open_sessions():
+    return {p["@session_id"]: p for p in agents() if p["@session_id"]} if running() else {}
+
+
+def open_chat(c, name=None):
+    """Focus the chat if an agent already has it; otherwise resume it in a new pane."""
+    live = open_sessions().get(c["id"])
+    if live:
+        set_target(live["pane_id"])
+        tmux("select-pane", "-t", live["pane_id"])
+        return live["@agent_name"], False
+    d = c["cwd"] if c["cwd"] and os.path.isdir(c["cwd"]) else os.path.expanduser("~")
+    return add_agent(name, d, resume=c["id"], kind=c["kind"]), True
+
+
+def chat_picker(query=""):
+    """Full-screen, searchable list of chats (runs in a tmux popup)."""
+    import curses
+    chats = all_chats()
+    live = open_sessions()
+
+    def ui(scr):
+        curses.curs_set(1)
+        curses.use_default_colors()
+        for i, c in enumerate((curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_MAGENTA, 8), 1):
+            curses.init_pair(i, c, -1)
+        q, sel, top = query, 0, 0
+        while True:
+            rows = filter_chats(chats, q)
+            H, W = scr.getmaxyx()
+            body = H - 4
+            sel = max(0, min(sel, len(rows) - 1))
+            top = min(max(top, sel - body + 1), sel) if rows else 0
+            scr.erase()
+            hdr = f" chats — {len(rows)}/{len(chats)}   ↑↓ move · Enter open · Esc close · type to search"
+            scr.addnstr(0, 0, hdr, W - 1, curses.A_BOLD | curses.color_pair(1))
+            for i, c in enumerate(rows[top:top + body]):
+                y, n = i + 1, top + i
+                mark = "●" if c["id"] in live else " "
+                folder = short_path(c["cwd"])[-24:]
+                line = f" {mark} {ago(c['updated']):<9} {c['kind']:<6} {folder:<24}  {c['title']}"
+                attr = curses.A_REVERSE if n == sel else 0
+                try:
+                    scr.addnstr(y, 0, line.ljust(W - 1), W - 1, attr)
+                except curses.error:
+                    pass
+            if rows:
+                c = rows[sel]
+                info = f" {c['kind']} {c['id']} · {short_path(c['cwd'])}"
+                if c["id"] in live:
+                    info += f" · open as '{live[c['id']]['@agent_name']}'"
+                last = f" last prompt: {c['last']}"
+                for y, t, a in ((H - 3, info, curses.color_pair(4)), (H - 2, last, curses.color_pair(2))):
+                    try:
+                        scr.addnstr(y, 0, t, W - 1, a)
+                    except curses.error:
+                        pass
+            try:
+                scr.addnstr(H - 1, 0, f" search: {q}", W - 1, curses.A_BOLD)
+            except curses.error:
+                pass
+            scr.refresh()
+            k = scr.get_wch()
+            if k in ("\x1b", "\x03", "\x07"):
+                return None
+            if k in ("\n", "\r", curses.KEY_ENTER):
+                return rows[sel] if rows else None
+            if k == curses.KEY_UP or k == "\x10":
+                sel -= 1
+            elif k == curses.KEY_DOWN or k == "\x0e":
+                sel += 1
+            elif k == curses.KEY_PPAGE:
+                sel -= body
+            elif k == curses.KEY_NPAGE:
+                sel += body
+            elif k in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
+                q, sel = q[:-1], 0
+            elif k == "\x15":  # Ctrl-U
+                q, sel = "", 0
+            elif isinstance(k, str) and k.isprintable():
+                q, sel = q + k, 0
+
+    os.environ.setdefault("ESCDELAY", "25")
+    c = curses.wrapper(ui)
+    if c:
+        name, new = open_chat(c)
+        if not new:
+            tmux("display-message", "-d", "2500", f"already open as {name}")
 
 
 # ── handoff: move a task to a different agent CLI, in place ─────────────────
@@ -554,6 +771,7 @@ HELP = """\
   /new [name] [dir] [:: prompt]   start an agent     /kill name    close one
   /resume [name] [dir] [:: search]  pick an old conversation   /continue [name] [dir]  latest one
   /restore [N]  bring back a whole earlier deck (no N = list them)
+  /chats [search]   browse every Claude/Codex chat on this machine; Enter reopens it here
   /new … -a codex   run another agent CLI       /handoff [name] codex [:: note]  swap CLIs, keep the work
   /agents           list agent CLIs
   /to name     set target (or @name)         /ls     list           /zoom name   fullscreen toggle
@@ -751,6 +969,18 @@ class Console:
                 mark = "\033[32m✓\033[0m" if ok else "\033[90m✗ not installed\033[0m"
                 lines.append(f"  {k:<10} {mark}  \033[2m{v['cmd']}\033[0m" + ("  (default)" if k == default else ""))
             self.emit("agent CLIs (use with /new … -a KIND, /handoff [agent] KIND):\n" + "\n".join(lines))
+        elif cmd in ("chats", "history"):
+            me = f"AGENTDECK_SOCKET={shlex.quote(SOCKET)} {shlex.quote(sys.executable)} {shlex.quote(SELF)}"
+            tmux("display-popup", "-E", "-w", "90%", "-h", "85%", "-T", " chats ",
+                 f"{me} _chatpicker {shlex.quote(rest)}")
+        elif cmd == "open":
+            if not rest:
+                raise RuntimeError("usage: /open SESSION-ID  (or use /chats to pick)")
+            hits = [c for c in all_chats() if c["id"].startswith(rest.split()[0])]
+            if len(hits) != 1:
+                raise RuntimeError(f"{len(hits)} chats match '{rest}' — use /chats")
+            name, new = open_chat(hits[0], rest.split()[1] if len(rest.split()) > 1 else None)
+            self.emit(f"\033[36m+ {name}\033[0m" if new else f"already open as {name}")
         elif cmd == "restore":
             if not rest:
                 self.emit("saved decks (newest first) — /restore N:\n" + describe_decks(saved_decks()))
@@ -810,7 +1040,7 @@ class Console:
         names = [p["@agent_name"] for p in agents()] if state == 0 or not hasattr(self, "_c") else None
         if state == 0:
             buf = readline.get_line_buffer()
-            cmds = ["/new", "/handoff", "/agents", "/resume", "/continue", "/restore", "/to", "/use", "/ls", "/kill", "/stop",
+            cmds = ["/chats", "/open", "/new", "/handoff", "/agents", "/resume", "/continue", "/restore", "/to", "/use", "/ls", "/kill", "/stop",
                     "/keys", "/zoom", "/layout", "/detach", "/exit", "/help"]
             words = buf.split()
             prev = words[-1] if buf.endswith(" ") and words else (words[-2] if len(words) > 1 else "")
@@ -913,7 +1143,7 @@ def parse_spec(spec):
     return spec, None
 
 
-def start(specs, restore=None):
+def start(specs, restore=None, chat=None):
     if not shutil.which("tmux"):
         sys.exit("agentdeck needs tmux:  brew install tmux")
     kinds, default = load_kinds()
@@ -937,6 +1167,9 @@ def start(specs, restore=None):
         tmux("bind-key", "-n", "M-.", "run-shell", "-b", f"{me} _cycle 1")
         tmux("bind-key", "-n", "M-,", "run-shell", "-b", f"{me} _cycle -1")
         tmux("bind-key", "n", "run-shell", "-b", f"{me} _cycle 1")
+    if chat:
+        name, new = open_chat(chat[0], chat[1])
+        print(f"+ {name}" if new else f"already open as {name}")
     if restore:
         print("+ restored " + ", ".join(restore_deck(restore)))
     kind, it = None, iter(specs)
@@ -972,6 +1205,25 @@ def main():
             cur = wopt("@target")
             i = (ids.index(cur) + int(argv[1])) % len(ids) if cur in ids else 0
             set_target(ids[i])
+    elif sub == "_chatpicker":
+        chat_picker(" ".join(argv[1:]))
+    elif sub == "chats":
+        q = " ".join(a for a in argv[1:] if a != "--all")
+        rows = filter_chats(all_chats(), q)
+        if "--all" not in argv:
+            rows = rows[:40]
+        live = open_sessions()
+        for c in rows:
+            mark = "●" if c["id"] in live else " "
+            print(f"{mark} {ago(c['updated']):<9} {c['kind']:<6} {c['id'][:8]}  "
+                  f"{short_path(c['cwd'])[-28:]:<28}  {c['title'][:80]}")
+    elif sub == "open":
+        if len(argv) < 2:
+            sys.exit("usage: agentdeck open SESSION-ID [NAME]")
+        hits = [c for c in all_chats() if c["id"].startswith(argv[1])]
+        if len(hits) != 1:
+            sys.exit(f"{len(hits)} chats match '{argv[1]}'")
+        start([], chat=(hits[0], argv[2] if len(argv) > 2 else None))
     elif sub == "_deliver":
         pane, path = argv[1], argv[2]
         with open(path) as f:

@@ -83,6 +83,8 @@ Ways to switch agents (the prompt updates live, and anything half-typed is kept)
 | `/resume [name] [dir] [:: search]` | starts an agent on Claude's "pick an old conversation" screen |
 | `/continue [name] [dir]` | starts an agent on the latest conversation in that folder |
 | `/restore [N]` | brings back an earlier deck (no N lists them) |
+| `/chats [search]` | browses every Claude & Codex chat on this machine; Enter reopens one in a pane |
+| `/open ID` | reopens a chat by session ID (a prefix is enough) |
 | `/ls` | lists agents with status, task title and folder |
 | `/stop api` | sends Esc to interrupt it (`/stop` alone interrupts all) |
 | `/zoom api` | full-screens a pane (`Ctrl-b z` toggles back) |
@@ -101,6 +103,32 @@ Up arrow recalls earlier prompts you typed. They're saved in `~/.agentdeck_histo
 - Every deck is saved as you go to `~/.agentdeck/decks/`. That includes each agent's name, folder, CLI and Claude session ID.
 - `/restore` (or `agentdeck decks`) lists saved decks. `/restore 1` (or `agentdeck restore`) brings one back, and each Claude agent resumes its exact conversation via `claude --resume <id>`. Codex agents use `codex resume --last`.
 - To reopen a single older conversation, use `/resume api ~/Github/api` for Claude's picker, or `/continue` for the latest conversation in that folder.
+
+### Browsing all your chats
+
+`/chats` opens a full-screen list of every Claude Code and Codex conversation on
+this machine, newest first. It reads `~/.claude/projects` and `~/.codex/sessions`.
+
+```
+ chats — 108/108   ↑↓ move · Enter open · Esc close · type to search
+ ● just now  claude ~/Github               Terminal multi-agent dashboard
+   5h ago    claude ~/Github/landscaping   Mobile-friendly next-app and kiosk UI
+   4d ago    codex  ~/Github               Incorporate New Haven map in 3D
+ claude 91cee771-… · ~/Github/landscaping-micro
+ last prompt: make the kiosk view work on the iPad too
+ search: kiosk
+```
+
+- Type to filter by title, folder, last prompt or CLI.
+- **Enter** reopens the chat as a new agent in its original folder (`claude --resume <id>` / `codex resume <id>`).
+- `●` marks chats already open in the deck; Enter on one of those just jumps to it.
+
+From any shell:
+
+```sh
+agentdeck chats                 # newest 40 (add --all, or a search: agentdeck chats kiosk)
+agentdeck open 91cee771         # reopen a chat in the deck (starting the deck if needed)
+```
 
 ### Mixing agents & handing off
 
