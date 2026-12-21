@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""agentdeck — run many Claude Code agents side by side in one terminal.
+
+Each agent gets its own tmux pane (full Claude Code UI). A central prompt at the
+bottom delegates messages to one agent, several, or all of them, and pane
+borders show live status (working / needs you / idle) so you never have to
+tab-hop to check progress.
+
+Usage:
+  agentdeck [AGENT ...]          start (or attach to) the deck, adding agents
+                                 AGENT is DIR, NAME=DIR, or NAME (uses cwd)
+  agentdeck add NAME [DIR] [:: PROMPT]
+  agentdeck send NAME|all TEXT   send a prompt from any shell
+  agentdeck ls                   list agents and their status
+  agentdeck kill                 shut the whole deck down
+"""
+import math
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+SOCKET = os.environ.get("AGENTDECK_SOCKET", "agentdeck")
+SESSION = "deck"
+CLAUDE = os.environ.get("AGENTDECK_CLAUDE", "claude")
+CONTROL_HEIGHT = int(os.environ.get("AGENTDECK_CONTROL_HEIGHT", "8"))
+NOTIFY = os.environ.get("AGENTDECK_NOTIFY", "1") != "0"  # macOS notifications
+SELF = os.path.realpath(__file__)
+HERE = os.path.dirname(SELF)
+CONF = next(
+    (p for p in (os.path.join(HERE, "agentdeck.tmux.conf"),
+                 os.path.join(HERE, "..", "share", "agentdeck", "agentdeck.tmux.conf"))
+     if os.path.exists(p)),
+    None,
+)
+SHELLS = {"bash", "zsh", "fish", "sh", "dash", "-bash", "-zsh", "login"}
+
+# ── tmux helpers ─────────────────────────────────────────────────────────────
+
+
+def tmux(*args, check=False):
+    cmd = ["tmux", "-L", SOCKET]
+    if CONF:
+        cmd += ["-f", CONF]
+    r = subprocess.run(cmd + list(args), capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or f"tmux {args[0]} failed")
+    return r.stdout.rstrip("\n") if r.returncode == 0 else None
+
+
+def running():
+    return tmux("has-session", "-t", SESSION) is not None
+
+
+FIELDS = ["pane_id", "pane_pid", "pane_active", "@role", "@agent_name", "@agent_idx",
+          "pane_current_command", "pane_title", "pane_current_path",
+          "pane_width", "pane_height", "@status"]
+
+
+def panes():
+    out = tmux("list-panes", "-t", f"{SESSION}:0", "-F", "\t".join("#{%s}" % f for f in FIELDS))
+    rows = []
+    for line in (out or "").splitlines():
+        rows.append(dict(zip(FIELDS, line.split("\t"))))
+    return rows
+
+
+def agents():
+    a = [p for p in panes() if p["@role"] == "agent"]
+    a.sort(key=lambda p: int(p["@agent_idx"] or 0))
+    return a
+
+
+def control_pane():
+    for p in panes():
+        if p["@role"] == "control":
+            return p
+    return None
+
+
+def wopt(name, value=None):
+    if value is None:
+        return tmux("show-options", "-wqv", "-t", f"{SESSION}:0", name) or ""
+    tmux("set-option", "-w", "-t", f"{SESSION}:0", name, value)
+
+
+def resolve(token):
+    """Find an agent by name, unique name prefix, or 1-based index."""
+    al = agents()
+    if token.isdigit():
+        i = int(token) - 1
+        return al[i] if 0 <= i < len(al) else None
+    for p in al:
+        if p["@agent_name"] == token:
+            return p
+    hits = [p for p in al if p["@agent_name"].startswith(token)]
+    return hits[0] if len(hits) == 1 else None
+
+
+# ── layout: agents in a grid, prompt full-width at the bottom ───────────────
+
+
+def _split(total, n):
+    usable = total - (n - 1)
+    base, extra = divmod(usable, n)
+    return [base + (1 if i < extra else 0) for i in range(n)]
+
+
+def _checksum(s):
+    c = 0
+    for ch in s:
+        c = ((c >> 1) + ((c & 1) << 15) + ord(ch)) & 0xFFFF
+    return "%04x" % c
+
+
+def relayout():
+    if not running():
+        return
+    ctl = control_pane()
+    al = agents()
+    if not ctl:
+        return
+    dims = tmux("display-message", "-p", "-t", f"{SESSION}:0", "#{window_width} #{window_height}")
+    W, H = map(int, dims.split())
+    cid = ctl["pane_id"].lstrip("%")
+    if not al:
+        body = f"{W}x{H},0,0,{cid}"
+    else:
+        hc = max(3, min(CONTROL_HEIGHT, H // 3))
+        ha = H - hc - 1
+        n = len(al)
+        aspect = W / max(1.0, ha * 2.2)  # terminal cells are ~2x taller than wide
+        cols = max(1, min(n, math.ceil(math.sqrt(n * aspect))))
+        rows = math.ceil(n / cols)
+        cols = math.ceil(n / rows)
+        heights = _split(ha, rows)
+        parts, y, k = [], 0, 0
+        for r, h in enumerate(heights):
+            row = al[k:k + cols]
+            k += cols
+            widths = _split(W, len(row))
+            x, cells = 0, []
+            for p, w in zip(row, widths):
+                cells.append(f"{w}x{h},{x},{y},{p['pane_id'].lstrip('%')}")
+                x += w + 1
+            parts.append(cells[0] if len(cells) == 1 else f"{W}x{h},0,{y}{{{','.join(cells)}}}")
+            y += h + 1
+        parts.append(f"{W}x{hc},0,{y},{cid}")
+        body = f"{W}x{H},0,0[{','.join(parts)}]"
+    # tmux fills layout slots in pane-index order (ids in the string are
+    # ignored), so first swap panes into order: agents by idx, prompt last.
+    want = [p["pane_id"] for p in al] + [ctl["pane_id"]]
+    for i, pid in enumerate(want):
+        cur = [p["pane_id"] for p in panes()]
+        if cur[i] != pid:
+            tmux("swap-pane", "-d", "-s", pid, "-t", cur[i])
+    tmux("select-layout", "-t", f"{SESSION}:0", f"{_checksum(body)},{body}")
+
+
+# ── agent lifecycle ─────────────────────────────────────────────────────────
+
+
+def add_agent(name=None, directory=None, prompt=None, extra_args=""):
+    directory = os.path.abspath(os.path.expanduser(directory or os.getcwd()))
+    if not os.path.isdir(directory):
+        raise RuntimeError(f"no such directory: {directory}")
+    al = agents()
+    taken = {p["@agent_name"] for p in al}
+    base = name or os.path.basename(directory.rstrip("/")) or "agent"
+    base = re.sub(r"[^\w.-]", "-", base)
+    name, i = base, 2
+    while name in taken:
+        name, i = f"{base}-{i}", i + 1
+
+    # Split the biggest pane so there's always room, then re-grid everything.
+    candidates = al or [control_pane()]
+    biggest = max(candidates, key=lambda p: int(p["pane_width"]) * int(p["pane_height"]))
+    shell = os.environ.get("SHELL", "/bin/zsh")
+    cmd = " ".join([CLAUDE, extra_args, shlex.quote(prompt) if prompt else ""]).strip()
+    script = (f"{cmd}; printf '\\n\\033[2m[agentdeck] claude exited — run `{CLAUDE}` to restart,"
+              f" or /kill {name}\\033[0m\\n'; exec {shlex.quote(shell)} -l")
+    pid = tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", biggest["pane_id"],
+               "-c", directory, shell, "-lc", script, check=True)
+    idx = int(wopt("@next_idx") or 1)
+    wopt("@next_idx", str(idx + 1))
+    tmux("set-option", "-p", "-t", pid, "@role", "agent")
+    tmux("set-option", "-p", "-t", pid, "@agent_name", name)
+    tmux("set-option", "-p", "-t", pid, "@agent_idx", str(idx))
+    tmux("set-option", "-p", "-t", pid, "@status", "starting")
+    relayout()
+    if not wopt("@target"):
+        set_target(pid)
+    return name
+
+
+def set_target(pane_id):
+    name = tmux("display-message", "-p", "-t", pane_id, "#{@agent_name}") if pane_id else ""
+    wopt("@target", pane_id or "")
+    wopt("@target_name", name or "")
+
+
+def send_text(pane_id, text):
+    tmux("send-keys", "-t", pane_id, "-l", "--", text)
+    time.sleep(0.15)  # let Claude's input box settle so Enter submits, not newlines
+    tmux("send-keys", "-t", pane_id, "Enter")
+
+
+# ── status detection ─────────────────────────────────────────────────────────
+
+ASK_RE = re.compile(r"Do you want to|Would you like to|❯ 1\. Yes|\(y/n\)", re.I)
+
+
+def detect(p):
+    # Agents run under `sh -lc "claude…; exec $SHELL"`: once only a bare shell
+    # with no children is left, claude has exited.
+    if p["pane_current_command"] in SHELLS:
+        kids = subprocess.run(["pgrep", "-P", p["pane_pid"]], capture_output=True, text=True).stdout
+        if not kids.strip():
+            return "exited"
+    screen = tmux("capture-pane", "-p", "-t", p["pane_id"]) or ""
+    tail = "\n".join(screen.rstrip().splitlines()[-30:])
+    # Whichever marker is lowest on screen is the current state.
+    work = tail.rfind("esc to interrupt")
+    ask = max((m.start() for m in ASK_RE.finditer(tail)), default=-1)
+    if ask > work:
+        return "needs you"
+    if work >= 0:
+        return "working"
+    return "idle"
+
+
+def notify(title, msg):
+    if NOTIFY and sys.platform == "darwin" and shutil.which("osascript"):
+        subprocess.Popen(["osascript", "-e",
+                          f"display notification {json_str(msg)} with title {json_str(title)}"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def json_str(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# ── the central prompt (runs in the bottom pane) ────────────────────────────
+
+HELP = """\
+\033[1mSend\033[0m
+  text                  → the current target (click a pane to retarget)
+  @name text            → one agent      (name, prefix, or number)
+  @api,web text         → several agents
+  @all text             → every agent
+\033[1mManage\033[0m
+  /new [name] [dir] [:: prompt]   start an agent     /kill name    close one
+  /to name     set target          /ls     list           /zoom name   fullscreen toggle
+  /stop name   send Esc (interrupt)                       /keys name K…  raw tmux keys
+  /layout      re-grid             /detach (or Ctrl-D)    /shutdown    kill everything
+\033[1mKeys\033[0m  click a pane to type in it directly · Alt-p or Ctrl-b g → back to this prompt
+      Alt-1..9 → jump to agent · Ctrl-b z → zoom pane · scroll wheel → scrollback"""
+
+COLORS = {"working": "33", "needs you": "35;1", "idle": "32", "exited": "90", "starting": "36"}
+
+
+class Console:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.prompt = "\033[1;36m❯\033[0m "
+        self.prompt_plain = "❯ "
+        self.status = {}
+        self.last_active = None
+        self.reading = False
+        self.last_line = None
+
+    def emit(self, msg):
+        """Print above the input line without clobbering what the user is typing."""
+        import readline
+        with self.lock:
+            if self.reading:  # redraw the prompt and whatever is half-typed
+                buf = readline.get_line_buffer().rstrip("\r\n")
+                if buf == self.last_line:  # libedit keeps the previous line until a keypress
+                    buf = ""
+                sys.stdout.write("\r\033[K" + msg + "\n" + self.prompt + buf)
+            else:
+                sys.stdout.write(msg + "\n")
+            sys.stdout.flush()
+
+    def watch(self):
+        while True:
+            try:
+                self.tick()
+            except Exception as e:  # never let the watcher die
+                self.emit(f"\033[31mwatcher: {e}\033[0m")
+            time.sleep(0.8)
+
+    def tick(self):
+        ps = panes()
+        al = [p for p in ps if p["@role"] == "agent"]
+        # Clicking an agent pane makes it the prompt's target.
+        active = next((p for p in ps if p["pane_active"] == "1"), None)
+        if active and active["pane_id"] != self.last_active:
+            self.last_active = active["pane_id"]
+            if active["@role"] == "agent" and wopt("@target") != active["pane_id"]:
+                set_target(active["pane_id"])
+        target = wopt("@target")
+        if target and not any(p["pane_id"] == target for p in al):
+            set_target(al[0]["pane_id"] if al else "")
+
+        counts = {}
+        live = set()
+        for p in al:
+            pid, name = p["pane_id"], p["@agent_name"]
+            live.add(pid)
+            st = detect(p)
+            prev = self.status.get(pid)
+            if st != p["@status"]:
+                tmux("set-option", "-p", "-t", pid, "@status", st)
+            if prev and prev != st:
+                if prev == "working" and st == "idle":
+                    self.emit(f"\033[32m✓ {name} finished\033[0m")
+                    tmux("display-message", "-d", "3000", f"✓ {name} finished")
+                    notify("agentdeck", f"{name} finished")
+                elif st == "needs you":
+                    self.emit(f"\033[35;1m⚠ {name} needs your input\033[0m  (@{name} 1 / 2 / 3, or click it)")
+                    notify("agentdeck", f"{name} needs your input")
+                elif st == "exited":
+                    self.emit(f"\033[90m· {name} exited\033[0m")
+            self.status[pid] = st
+            counts[st] = counts.get(st, 0) + 1
+        for pid in list(self.status):
+            if pid not in live:
+                del self.status[pid]
+        summary = "  ".join(f"#[fg={c}]{n} {s}" for s, n, c in (
+            ("working", counts.get("working", 0), "yellow"),
+            ("needs you", counts.get("needs you", 0), "magenta"),
+            ("idle", counts.get("idle", 0), "green"),
+            ("exited", counts.get("exited", 0), "colour244"),
+        ) if n) or "no agents — /new"
+        tmux("set-option", "-t", SESSION, "@summary", summary)
+
+    def targets(self, spec):
+        if spec == "all":
+            return agents()
+        out = []
+        for tok in spec.split(","):
+            p = resolve(tok)
+            if not p:
+                raise RuntimeError(f"no agent '{tok}'")
+            out.append(p)
+        return out
+
+    def run(self, line):
+        line = line.strip()
+        if not line:
+            return
+        if line.startswith("@"):
+            spec, _, text = line[1:].partition(" ")
+            ts = self.targets(spec)
+            if not text.strip():
+                if len(ts) == 1:
+                    set_target(ts[0]["pane_id"])
+                    self.emit(f"target → {ts[0]['@agent_name']}")
+                return
+            for p in ts:
+                send_text(p["pane_id"], text)
+            self.emit(f"\033[2m→ {', '.join(p['@agent_name'] for p in ts)}\033[0m")
+            return
+        if line.startswith("/"):
+            cmd, _, rest = line[1:].partition(" ")
+            return self.command(cmd, rest.strip())
+        target = wopt("@target")
+        if not target:
+            raise RuntimeError("no target — /new an agent or click one")
+        send_text(target, line)
+        name = next((p["@agent_name"] for p in agents() if p["pane_id"] == target), "?")
+        self.emit(f"\033[2m→ {name}\033[0m")
+
+    def command(self, cmd, rest):
+        if cmd in ("h", "help", "?"):
+            self.emit(HELP)
+        elif cmd in ("new", "add"):
+            head, _, prompt = rest.partition("::")
+            args = shlex.split(head)
+            name = directory = None
+            if len(args) >= 2:
+                name, directory = args[0], args[1]
+            elif len(args) == 1:
+                a = os.path.expanduser(args[0])
+                if "/" in args[0] or args[0] in (".", "~") or os.path.isdir(a) and not resolve(args[0]):
+                    directory = a
+                else:
+                    name = args[0]
+            n = add_agent(name, directory, prompt.strip() or None)
+            self.emit(f"\033[36m+ {n}\033[0m")
+        elif cmd in ("to", "target"):
+            p = self.targets(rest)[0]
+            set_target(p["pane_id"])
+            self.emit(f"target → {p['@agent_name']}")
+        elif cmd in ("ls", "list"):
+            tgt = wopt("@target")
+            lines = []
+            for i, p in enumerate(agents(), 1):
+                st = p["@status"]
+                mark = "◆" if p["pane_id"] == tgt else " "
+                lines.append(f" {mark} {i}. {p['@agent_name']:<16} \033[{COLORS.get(st, '0')}m{st:<10}\033[0m "
+                             f"{p['pane_title'][:40]:<40} \033[2m{p['pane_current_path'].replace(os.path.expanduser('~'), '~')}\033[0m")
+            self.emit("\n".join(lines) or "no agents — /new [name] [dir]")
+        elif cmd in ("kill", "close", "rm"):
+            for p in self.targets(rest):
+                tmux("kill-pane", "-t", p["pane_id"])
+                self.emit(f"\033[90m- {p['@agent_name']}\033[0m")
+            relayout()
+        elif cmd in ("stop", "esc", "interrupt"):
+            for p in self.targets(rest or "all"):
+                tmux("send-keys", "-t", p["pane_id"], "Escape")
+        elif cmd == "keys":
+            spec, _, keys = rest.partition(" ")
+            for p in self.targets(spec):
+                tmux("send-keys", "-t", p["pane_id"], *shlex.split(keys))
+        elif cmd == "zoom":
+            p = self.targets(rest)[0] if rest else None
+            tmux("resize-pane", "-Z", "-t", p["pane_id"] if p else os.environ["TMUX_PANE"])
+            if p:
+                tmux("select-pane", "-t", p["pane_id"])
+        elif cmd == "layout":
+            relayout()
+        elif cmd in ("detach", "q", "quit"):
+            tmux("detach-client")
+        elif cmd == "shutdown":
+            tmux("kill-server")
+        else:
+            raise RuntimeError(f"unknown command /{cmd} — try /help")
+
+    def complete(self, text, state):
+        import readline
+        names = [p["@agent_name"] for p in agents()] if state == 0 or not hasattr(self, "_c") else None
+        if state == 0:
+            buf = readline.get_line_buffer()
+            cmds = ["/new", "/to", "/ls", "/kill", "/stop", "/keys", "/zoom", "/layout", "/detach",
+                    "/shutdown", "/help"]
+            if text.startswith("@"):
+                opts = ["@all"] + [f"@{n}" for n in names]
+            elif text.startswith("/") and buf.lstrip() == text:
+                opts = cmds
+            else:
+                opts = names
+            self._c = [o + " " for o in opts if o.startswith(text)]
+        return self._c[state] if state < len(self._c) else None
+
+    def loop(self):
+        import readline
+        readline.set_completer_delims(" ,")
+        readline.set_completer(self.complete)
+        if "libedit" in (readline.__doc__ or ""):
+            readline.parse_and_bind("bind ^I rl_complete")
+        else:
+            readline.parse_and_bind("tab: complete")
+        hist = os.path.expanduser("~/.agentdeck_history")
+        try:
+            readline.read_history_file(hist)
+        except OSError:
+            pass
+        threading.Thread(target=self.watch, daemon=True).start()
+        print("\033[1magentdeck\033[0m — type /help.  Click any agent to type into it directly; "
+              "Alt-p or Ctrl-b g brings you back here.")
+        while True:
+            try:
+                self.reading = True
+                line = input(self.prompt)
+                self.reading = False
+                self.last_line = line
+            except EOFError:
+                self.reading = False
+                print()
+                tmux("detach-client")
+                continue
+            except KeyboardInterrupt:
+                self.reading = False
+                print()
+                continue
+            try:
+                readline.write_history_file(hist)
+            except OSError:
+                pass
+            try:
+                self.run(line)
+            except Exception as e:
+                self.emit(f"\033[31m{e}\033[0m")
+
+
+# ── entry points ─────────────────────────────────────────────────────────────
+
+
+def parse_spec(spec):
+    if "=" in spec:
+        name, directory = spec.split("=", 1)
+        return name, directory
+    d = os.path.expanduser(spec)
+    if os.path.isdir(d):
+        return None, d
+    return spec, None
+
+
+def start(specs):
+    if not shutil.which("tmux"):
+        sys.exit("agentdeck needs tmux:  brew install tmux")
+    if not shutil.which(CLAUDE.split()[0]):
+        sys.exit(f"agentdeck can't find `{CLAUDE}` on PATH (set AGENTDECK_CLAUDE)")
+    if not running():
+        size = shutil.get_terminal_size((200, 50))
+        console = f"while true; do {shlex.quote(sys.executable)} {shlex.quote(SELF)} _console; sleep 1; done"
+        pid = tmux("new-session", "-d", "-s", SESSION, "-n", "agents", "-x", str(size.columns),
+                   "-y", str(size.lines - 1), "-c", os.getcwd(), "-P", "-F", "#{pane_id}",
+                   "sh", "-c", console, check=True)
+        tmux("set-option", "-p", "-t", pid, "@role", "control")
+        me = f"AGENTDECK_SOCKET={shlex.quote(SOCKET)} {shlex.quote(sys.executable)} {shlex.quote(SELF)}"
+        hook = f"run-shell -b {shlex.quote(me + ' _relayout')}"
+        for h in ("client-resized", "after-kill-pane", "pane-exited"):
+            tmux("set-hook", "-g", h, hook)
+        for i in range(1, 10):
+            tmux("bind-key", "-n", f"M-{i}", "run-shell", "-b", f"{me} _focus {i}")
+    for s in specs:
+        name, directory = parse_spec(s)
+        print(f"+ {add_agent(name, directory)}")
+    if os.environ.get("AGENTDECK_NO_ATTACH"):
+        return
+    env = dict(os.environ)
+    env.pop("TMUX", None)  # allow launching from inside another tmux
+    cmd = ["tmux", "-L", SOCKET] + (["-f", CONF] if CONF else []) + ["attach", "-t", SESSION]
+    os.execvpe("tmux", cmd, env)
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    sub = argv[0] if argv else None
+    if sub == "_console":
+        Console().loop()
+    elif sub == "_relayout":
+        time.sleep(0.1)
+        relayout()
+    elif sub == "_focus":
+        p = resolve(argv[1])
+        if p:
+            tmux("select-pane", "-t", p["pane_id"])
+    elif sub == "add":
+        if not running():
+            sys.exit("agentdeck isn't running — start it with `agentdeck`")
+        rest = " ".join(shlex.quote(a) for a in argv[1:])
+        head, _, prompt = rest.partition("::")
+        args = shlex.split(head)
+        print("+ " + add_agent(args[0] if args else None, args[1] if len(args) > 1 else None,
+                               prompt.strip() or None))
+    elif sub == "send":
+        if len(argv) < 3:
+            sys.exit("usage: agentdeck send NAME|all TEXT")
+        c = Console()
+        for p in c.targets(argv[1]):
+            send_text(p["pane_id"], " ".join(argv[2:]))
+    elif sub == "ls":
+        for i, p in enumerate(agents(), 1):
+            print(f"{i}. {p['@agent_name']:<16} {p['@status']:<10} {p['pane_title'][:50]:<50} {p['pane_current_path']}")
+    elif sub == "kill":
+        tmux("kill-server")
+    else:
+        start(argv)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as e:
+        sys.exit(f"agentdeck: {e}")
