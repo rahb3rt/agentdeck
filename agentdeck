@@ -50,7 +50,7 @@ CONF = next(
     None,
 )
 DECKS = os.path.expanduser(os.environ.get("AGENTDECK_HOME", "~/.agentdeck")) + "/decks"
-CLAUDE_PROJECTS = os.path.expanduser("~/.claude/projects")
+CLAUDE_PROJECTS = os.path.join(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude")), "projects")
 SHELLS = {"bash", "zsh", "fish", "sh", "dash", "-bash", "-zsh", "login"}
 
 # ── tmux helpers ─────────────────────────────────────────────────────────────
@@ -71,7 +71,7 @@ def running():
 
 
 FIELDS = ["pane_id", "pane_pid", "pane_active", "@role", "@agent_name", "@agent_idx",
-          "@agent_dir", "@session_id", "@started", "@kind",
+          "@agent_dir", "@session_id", "@started", "@kind", "@mode",
           "pane_current_command", "pane_title", "pane_current_path",
           "pane_width", "pane_height", "@status"]
 
@@ -188,16 +188,43 @@ def relayout():
 #   picker    args to open its own "pick an old conversation" screen
 #   working / ask   regexes (on the visible screen) for the status lights
 
+_CLAUDE = {"prompt": "{prompt}", "session": "--session-id {sid} -n {name}",
+           "resume": "--resume {sid}", "continue": "--continue", "picker": "--resume",
+           "auto": "--permission-mode auto", "yolo": "--dangerously-skip-permissions"}
+# Codex: write/run freely inside the project sandbox; ask only to step outside it.
+_CODEX_AUTO = "--sandbox workspace-write --ask-for-approval on-request"
+_CODEX_YOLO = "--dangerously-bypass-approvals-and-sandbox"
+LOCAL_URL = os.environ.get("AGENTDECK_LOCAL_URL", "http://localhost:11434")   # Ollama by default
+LOCAL_MODEL = os.environ.get("AGENTDECK_LOCAL_MODEL", "qwen3-coder")
+
 KINDS = {
-    "claude": {"cmd": "claude", "prompt": "{prompt}", "session": "--session-id {sid} -n {name}",
-               "resume": "--resume {sid}", "continue": "--continue", "picker": "--resume"},
+    "claude": {"cmd": "claude", **_CLAUDE, "about": "Anthropic Claude Code"},
     "codex": {"cmd": "codex", "prompt": "{prompt}", "resume": "resume {sid}", "continue": "resume --last",
-              "picker": "resume"},
-    "gemini": {"cmd": "gemini", "prompt": "-i {prompt}"},
-    "aider": {"cmd": "aider", "prompt": None, "working": r"Waiting for|Thinking|tokens/s",
+              "picker": "resume", "auto": _CODEX_AUTO, "yolo": _CODEX_YOLO,
+              "about": "OpenAI Codex (signs in with ChatGPT)"},
+    "gemini": {"cmd": "gemini", "prompt": "-i {prompt}", "resume": "--resume {sid}",
+               "continue": "--resume latest", "auto": "--approval-mode auto_edit",
+               "yolo": "--approval-mode yolo", "about": "Google Gemini CLI"},
+    "grok": {"cmd": "grok", "prompt": None, "resume": "--resume {sid}", "continue": "--continue",
+             "auto": "--permission-mode auto", "yolo": "--always-approve", "about": "xAI Grok Build"},
+    # Self-hosted: Claude Code driving your own model through any Anthropic-compatible
+    # server (Ollama 0.14+, llama.cpp, vLLM, LiteLLM…). Point it elsewhere with
+    # AGENTDECK_LOCAL_URL / AGENTDECK_LOCAL_MODEL, or override "local" in agents.json.
+    # (Claude's "auto" mode relies on Anthropic's classifier, so local models auto-accept edits instead.)
+    "local": {"cmd": f"claude --model {shlex.quote(LOCAL_MODEL)}", **_CLAUDE,
+              "auto": "--permission-mode acceptEdits",
+              "env": {"ANTHROPIC_BASE_URL": LOCAL_URL,
+                      "ANTHROPIC_AUTH_TOKEN": os.environ.get("AGENTDECK_LOCAL_TOKEN", "local")},
+              "about": f"self-hosted: Claude Code → {LOCAL_MODEL} at {LOCAL_URL}"},
+    "local-codex": {"cmd": "codex --oss", "prompt": "{prompt}", "auto": _CODEX_AUTO, "yolo": _CODEX_YOLO,
+                    "about": "self-hosted: Codex → Ollama / LM Studio (--oss)"},
+    "aider": {"cmd": "aider", "prompt": None, "yolo": "--yes-always", "working": r"Waiting for|Thinking|tokens/s",
               "ask": r"\(Y\)es/\(N\)o|\[Yes\]"},
     "opencode": {"cmd": "opencode", "prompt": None, "working": r"esc (to )?interrupt"},
 }
+ALIASES = {"chatgpt": "codex", "chat": "codex", "openai": "codex", "gpt": "codex",
+           "anthropic": "claude", "google": "gemini", "xai": "grok",
+           "selfhosted": "local", "self-hosted": "local", "ollama": "local", "oss": "local-codex"}
 DEFAULT_WORKING = r"esc to interrupt|esc to cancel|esc interrupt"
 DEFAULT_ASK = r"Do you want to|Would you like to|❯ 1\. Yes|\(y/n\)|\[y/N\]|\[Y/n\]|Allow (once|always)|Approve\?"
 
@@ -212,20 +239,50 @@ def load_kinds():
         with open(path) as f:
             cfg = json.load(f)
         default = cfg.pop("default", default)
+        cfg.pop("autonomy", None)
         for k, v in cfg.items():
             kinds[k] = {**kinds.get(k, {}), **v}
     return kinds, default
+
+
+# How much agents may do without asking:
+#   auto  edits + safe commands run on their own; risky/critical actions still ask (default)
+#   yolo  approve everything (only in throwaway / sandboxed environments)
+#   ask   each CLI's own default prompts
+MODES = ("auto", "yolo", "ask")
+
+
+def default_mode():
+    if running():
+        m = tmux("show-options", "-qv", "-t", SESSION, "@mode")
+        if m in MODES:
+            return m
+    m = os.environ.get("AGENTDECK_AUTONOMY", "")
+    if m in MODES:
+        return m
+    path = os.path.expanduser(os.environ.get("AGENTDECK_HOME", "~/.agentdeck")) + "/agents.json"
+    if os.path.exists(path):
+        try:
+            with open(path) as f:
+                m = json.load(f).get("autonomy", "")
+        except ValueError:
+            m = ""
+        if m in MODES:
+            return m
+    return "auto"
 
 
 def kind_of(name):
     kinds, default = load_kinds()
     name = name or default
     if name not in kinds:
+        name = ALIASES.get(name.lower(), name)
+    if name not in kinds:
         raise RuntimeError(f"unknown agent '{name}' — known: {', '.join(kinds)} (add more in ~/.agentdeck/agents.json)")
     return name, kinds[name]
 
 
-def build_command(kind, name, prompt=None, resume=None):
+def build_command(kind, name, prompt=None, resume=None, mode=None):
     """-> (shell command, session id or "", prompt still to be typed or None).
     resume: None new · sid · "" picker (prompt = search) · "continue"."""
     k = kind_of(kind)[1]
@@ -247,17 +304,24 @@ def build_command(kind, name, prompt=None, resume=None):
         args.append(k["resume"].format(sid=q(resume)))
     elif k.get("continue"):
         args.append(k["continue"])
+    mode = mode or default_mode()
+    if mode != "ask" and k.get(mode):
+        args.append(k[mode])
     if prompt:
         if k.get("prompt"):
             args.append(k["prompt"].replace("{prompt}", q(prompt)))
         else:
             typed = prompt
-    return " ".join([k["cmd"]] + args), sid, typed
+    env = " ".join(f"{e}={q(str(v))}" for e, v in (k.get("env") or {}).items())
+    return " ".join(([f"env {env}"] if env else []) + [k["cmd"]] + args), sid, typed
 
 
 def pane_script(cmd, name):
     shell = os.environ.get("SHELL", "/bin/zsh")
-    first = shlex.quote(cmd.split()[0])
+    words = cmd.split()
+    if words[0] == "env":  # skip `env K=V …` to name the real command
+        words = [w for w in words[1:] if "=" not in w] or ["agent"]
+    first = shlex.quote(words[0])
     return (f"{cmd}; printf '\\n\\033[2m[agentdeck] agent exited — run %s to restart,"
             f" or /kill {name}\\033[0m\\n' {first}; exec {shlex.quote(shell)} -l")
 
@@ -273,8 +337,9 @@ def deliver_later(pane_id, text, delay=4):
     tmux("run-shell", "-b", f"sleep {delay}; {me} _deliver {pane_id} {shlex.quote(path)}")
 
 
-def tag_pane(pid, kind, sid):
+def tag_pane(pid, kind, sid, mode):
     tmux("set-option", "-p", "-t", pid, "@kind", kind)
+    tmux("set-option", "-p", "-t", pid, "@mode", mode)
     tmux("set-option", "-p", "-t", pid, "@session_id", sid)
     tmux("set-option", "-p", "-t", pid, "@started", str(int(time.time())))
     tmux("set-option", "-p", "-t", pid, "@status", "starting")
@@ -283,7 +348,7 @@ def tag_pane(pid, kind, sid):
 # ── agent lifecycle ─────────────────────────────────────────────────────────
 
 
-def add_agent(name=None, directory=None, prompt=None, resume=None, kind=None):
+def add_agent(name=None, directory=None, prompt=None, resume=None, kind=None, mode=None):
     """Start an agent pane running `kind` (default: claude)."""
     kind = kind_of(kind)[0]
     directory = os.path.abspath(os.path.expanduser(directory or os.getcwd()))
@@ -296,7 +361,8 @@ def add_agent(name=None, directory=None, prompt=None, resume=None, kind=None):
     name, i = base, 2
     while name in taken:
         name, i = f"{base}-{i}", i + 1
-    cmd, sid, typed = build_command(kind, name, prompt, resume)
+    mode = mode or default_mode()
+    cmd, sid, typed = build_command(kind, name, prompt, resume, mode)
 
     # Split the biggest pane so there's always room, then re-grid everything.
     candidates = al or [control_pane()]
@@ -310,7 +376,7 @@ def add_agent(name=None, directory=None, prompt=None, resume=None, kind=None):
     tmux("set-option", "-p", "-t", pid, "@agent_name", name)
     tmux("set-option", "-p", "-t", pid, "@agent_idx", str(idx))
     tmux("set-option", "-p", "-t", pid, "@agent_dir", directory)
-    tag_pane(pid, kind, sid)
+    tag_pane(pid, kind, sid, mode)
     if typed:
         deliver_later(pid, typed)
     relayout()
@@ -440,8 +506,10 @@ def filter_chats(chats, query):
 
 
 def short_path(p):
-    home = os.path.expanduser("~")
-    return "~" + p[len(home):] if p.startswith(home) else p
+    for home in (os.path.expanduser("~"), os.path.realpath(os.path.expanduser("~"))):
+        if p == home or p.startswith(home + "/"):
+            return "~" + p[len(home):]
+    return p
 
 
 def open_sessions():
@@ -592,10 +660,11 @@ def handoff(p, to_kind, extra=""):
              f"and carry on with the work.")
     if extra:
         brief += f" Additional instructions: {extra}"
-    cmd, sid, typed = build_command(to_kind, name, brief)
+    mode = p["@mode"] or default_mode()
+    cmd, sid, typed = build_command(to_kind, name, brief, mode=mode)
     tmux("respawn-pane", "-k", "-t", p["pane_id"], "-c", directory,
          os.environ.get("SHELL", "/bin/zsh"), "-lc", pane_script(cmd, name))
-    tag_pane(p["pane_id"], to_kind, sid)
+    tag_pane(p["pane_id"], to_kind, sid, mode)
     if typed:
         deliver_later(p["pane_id"], typed)
     save_deck()
@@ -652,7 +721,8 @@ def save_deck():
                 claimed.add(sid)
                 tmux("set-option", "-p", "-t", p["pane_id"], "@session_id", sid)
         out.append({"name": p["@agent_name"], "dir": p["@agent_dir"] or p["pane_current_path"],
-                    "session": sid, "kind": p["@kind"] or "claude", "title": p["pane_title"]})
+                    "session": sid, "kind": p["@kind"] or "claude", "mode": p["@mode"] or "",
+                    "title": p["pane_title"]})
     os.makedirs(DECKS, exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
@@ -703,7 +773,7 @@ def restore_deck(n=1):
         if not os.path.isdir(a["dir"]):
             continue
         names.append(add_agent(a["name"], a["dir"], resume=a.get("session") or "continue",
-                               kind=a.get("kind") or "claude"))
+                               kind=a.get("kind") or "claude", mode=a.get("mode") or None))
     os.remove(os.path.join(DECKS, f"{d['id']}.json"))  # it now lives on as the running deck
     return names
 
@@ -768,7 +838,8 @@ def send_text(pane_id, text):
 def detect(p):
     # Agents run under `sh -lc "claude…; exec $SHELL"`: once only a bare shell
     # with no children is left, claude has exited.
-    if p["pane_current_command"] in SHELLS:
+    just_started = time.time() - int(p["@started"] or 0) < 8  # mid-launch / mid-handoff
+    if p["pane_current_command"] in SHELLS and not just_started:
         kids = subprocess.run(["pgrep", "-P", p["pane_pid"]], capture_output=True, text=True).stdout
         if not kids.strip():
             return "exited"
@@ -810,7 +881,8 @@ HELP = """\
   /restore [N]  bring back a whole earlier deck (no N = list them)
   /chats [search]   browse every Claude/Codex chat on this machine; Enter reopens it here
   /new … -a codex   run another agent CLI       /handoff [name] codex [:: note]  swap CLIs, keep the work
-  /agents           list agent CLIs
+  /agents           list agent CLIs         /mode auto|yolo|ask   how much agents may do unasked
+  /new … --yolo / --ask   override autonomy for one agent (default: auto)
   /to name     set target (or @name)         /ls     list           /zoom name   fullscreen toggle
   /stop name   send Esc (interrupt)                       /keys name K…  raw tmux keys
   /layout      re-grid      /detach (or Ctrl-D) keep running in background
@@ -975,7 +1047,7 @@ class Console:
             self.emit(HELP)
         elif cmd in ("new", "add", "resume", "continue"):
             head, _, prompt = rest.partition("::")
-            args, kind = pop_kind(shlex.split(head))
+            args, kind, mode = pop_kind(shlex.split(head))
             name = directory = None
             if len(args) >= 2:
                 name, directory = args[0], args[1]
@@ -986,7 +1058,7 @@ class Console:
                 else:
                     name = args[0]
             resume = {"resume": "", "continue": "continue"}.get(cmd)
-            n = add_agent(name, directory, prompt.strip() or None, resume=resume, kind=kind)
+            n = add_agent(name, directory, prompt.strip() or None, resume=resume, kind=kind, mode=mode)
             self.emit(f"\033[36m+ {n}\033[0m" + ("  (pick a conversation in its pane)" if cmd == "resume" else ""))
         elif cmd in ("handoff", "switch", "hand"):
             head, _, extra = rest.partition("::")
@@ -998,15 +1070,30 @@ class Console:
             p = self.targets(args[0])[0]
             path = handoff(p, args[1], extra.strip())
             self.emit(f"\033[36m⇄ {p['@agent_name']}: {p['@kind'] or 'claude'} → {args[1]}\033[0m"
-                      f"  \033[2m(log: {path.replace(os.path.expanduser('~'), '~')})\033[0m")
+                      f"  \033[2m(log: {short_path(path)})\033[0m")
+        elif cmd == "mode":
+            if rest:
+                if rest not in MODES:
+                    raise RuntimeError("usage: /mode auto|yolo|ask")
+                tmux("set-option", "-t", SESSION, "@mode", rest)
+            m = default_mode()
+            about = {"auto": "edits & safe commands run on their own; risky ones still ask",
+                     "yolo": "agents approve everything themselves — use only in sandboxes",
+                     "ask": "each agent asks before edits/commands (its CLI default)"}[m]
+            per = ", ".join(f"{p['@agent_name']}={p['@mode'] or '?'}" for p in agents())
+            self.emit(f"new agents start in \033[1m{m}\033[0m mode — {about}"
+                      + (f"\n\033[2mrunning: {per}  (change one: Shift+Tab inside it, or /handoff it to the same AI)\033[0m" if per else ""))
         elif cmd == "agents":
             kinds, default = load_kinds()
             lines = []
             for k, v in kinds.items():
                 ok = shutil.which(v["cmd"].split()[0])
-                mark = "\033[32m✓\033[0m" if ok else "\033[90m✗ not installed\033[0m"
-                lines.append(f"  {k:<10} {mark}  \033[2m{v['cmd']}\033[0m" + ("  (default)" if k == default else ""))
-            self.emit("agent CLIs (use with /new … -a KIND, /handoff [agent] KIND):\n" + "\n".join(lines))
+                mark = "\033[32m✓\033[0m" if ok else "\033[90m✗\033[0m"
+                aka = [a for a, t in ALIASES.items() if t == k]
+                lines.append(f"  {mark} {k:<12}\033[2m{v.get('about', v['cmd'])}"
+                             + (f"  (aka {', '.join(aka)})" if aka else "") + "\033[0m"
+                             + ("  \033[36m(default)\033[0m" if k == default else ""))
+            self.emit("agents (✓ installed) — /new … -a KIND · /handoff [agent] KIND:\n" + "\n".join(lines))
         elif cmd in ("chats", "history"):
             me = f"AGENTDECK_SOCKET={shlex.quote(SOCKET)} {shlex.quote(sys.executable)} {shlex.quote(SELF)}"
             tmux("display-popup", "-E", "-w", "90%", "-h", "85%", "-T", " chats ",
@@ -1038,7 +1125,7 @@ class Console:
                 st = p["@status"]
                 mark = "◆" if p["pane_id"] == tgt else " "
                 lines.append(f" {mark} {i}. {p['@agent_name']:<16} \033[{COLORS.get(st, '0')}m{st:<10}\033[0m "
-                             f"{p['pane_title'][:40]:<40} \033[2m{p['pane_current_path'].replace(os.path.expanduser('~'), '~')}\033[0m")
+                             f"{p['pane_title'][:40]:<40} \033[2m{short_path(p['@agent_dir'] or p['pane_current_path'])}\033[0m")
             self.emit("\n".join(lines) or "no agents — /new [name] [dir]")
         elif cmd in ("kill", "close", "rm"):
             for p in self.targets(rest):
@@ -1087,14 +1174,14 @@ class Console:
         names = [p["@agent_name"] for p in agents()] if state == 0 or not hasattr(self, "_c") else None
         if state == 0:
             buf = readline.get_line_buffer()
-            cmds = ["/chats", "/open", "/new", "/handoff", "/agents", "/resume", "/continue", "/restore", "/to", "/use", "/ls", "/kill", "/stop",
+            cmds = ["/chats", "/open", "/new", "/handoff", "/agents", "/mode", "/resume", "/continue", "/restore", "/to", "/use", "/ls", "/kill", "/stop",
                     "/keys", "/zoom", "/layout", "/detach", "/fresh", "/exit", "/help"]
             words = buf.split()
             prev = words[-1] if buf.endswith(" ") and words else (words[-2] if len(words) > 1 else "")
             if text.startswith("@"):
                 opts = ["@all"] + [f"@{n}" for n in names]
             elif prev in ("-a", "--agent") or (words and words[0] in ("/handoff", "/switch") and len(words) >= 2):
-                opts = list(load_kinds()[0]) + names
+                opts = list(load_kinds()[0]) + list(ALIASES) + names
             elif text.startswith("/") and buf.lstrip() == text:
                 opts = cmds
             else:
@@ -1168,16 +1255,24 @@ class Console:
 
 
 def pop_kind(args):
-    """Pull `-a KIND` / `--agent KIND` (or KIND:… prefix-free) out of an arg list."""
-    kind, out, it = None, [], iter(args)
+    """Pull `-a KIND` and an autonomy flag (`--yolo`, `--ask`, `--auto`,
+    `--mode M`) out of an arg list → (rest, kind, mode)."""
+    kind = mode = None
+    out, it = [], iter(args)
     for a in it:
         if a in ("-a", "--agent"):
             kind = next(it, None)
         elif a.startswith("--agent="):
             kind = a.split("=", 1)[1]
+        elif a in ("--yolo", "--ask", "--auto"):
+            mode = a[2:]
+        elif a == "--mode":
+            mode = next(it, None)
         else:
             out.append(a)
-    return out, kind
+    if mode and mode not in MODES:
+        raise RuntimeError(f"unknown mode '{mode}' — use auto, yolo or ask")
+    return out, kind, mode
 
 
 def parse_spec(spec):
@@ -1222,13 +1317,17 @@ def start(specs, restore=None, chat=None):
         print(f"+ {name}" if new else f"already open as {name}")
     if restore:
         print("+ restored " + ", ".join(restore_deck(restore)))
-    kind, it = None, iter(specs)
-    for s in it:  # `-a codex` applies to the agents listed after it
+    kind = mode = None
+    it = iter(specs)
+    for s in it:  # `-a codex` / `--yolo` apply to the agents listed after them
         if s in ("-a", "--agent"):
             kind = next(it, None)
             continue
+        if s in ("--yolo", "--ask", "--auto"):
+            mode = s[2:]
+            continue
         name, directory = parse_spec(s)
-        print(f"+ {add_agent(name, directory, kind=kind)}")
+        print(f"+ {add_agent(name, directory, kind=kind, mode=mode)}")
     if os.environ.get("AGENTDECK_NO_ATTACH"):
         return
     env = dict(os.environ)
@@ -1290,7 +1389,9 @@ def main():
     elif sub == "agents":
         kinds, default = load_kinds()
         for k, v in kinds.items():
-            print(f"{k:<10} {'ok ' if shutil.which(v['cmd'].split()[0]) else '-- '} {v['cmd']}" + ("  (default)" if k == default else ""))
+            aka = [a for a, t in ALIASES.items() if t == k]
+            print(f"{'ok' if shutil.which(v['cmd'].split()[0]) else '--'}  {k:<12} {v.get('about', v['cmd'])}"
+                  + (f"  (aka {', '.join(aka)})" if aka else "") + ("  (default)" if k == default else ""))
     elif sub == "_focus":
         p = resolve(argv[1])
         if p:
@@ -1300,9 +1401,9 @@ def main():
             sys.exit("agentdeck isn't running — start it with `agentdeck`")
         rest = " ".join(shlex.quote(a) for a in argv[1:])
         head, _, prompt = rest.partition("::")
-        args, kind = pop_kind(shlex.split(head))
+        args, kind, mode = pop_kind(shlex.split(head))
         print("+ " + add_agent(args[0] if args else None, args[1] if len(args) > 1 else None,
-                               prompt.strip() or None, kind=kind))
+                               prompt.strip() or None, kind=kind, mode=mode))
     elif sub == "send":
         if len(argv) < 3:
             sys.exit("usage: agentdeck send NAME|all TEXT")
