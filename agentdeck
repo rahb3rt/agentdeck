@@ -12,6 +12,8 @@ Usage:
   agentdeck -a codex DIR …       start agents with another CLI (see `agentdeck agents`)
   agentdeck add NAME [DIR] [-a KIND] [:: PROMPT]
   agentdeck handoff NAME KIND [NOTE]  swap an agent's CLI, briefing the new one
+  agentdeck rename OLD NEW       rename an agent
+  agentdeck team NAME NAME… [:: GOAL]  let agents message each other
   agentdeck send NAME|all TEXT   send a prompt from any shell
   agentdeck ls                   list agents and their status
   agentdeck new [AGENT ...]      close any running deck and start a fresh one
@@ -36,11 +38,12 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime
 
 SOCKET = os.environ.get("AGENTDECK_SOCKET", "agentdeck")
 SESSION = "deck"
 CONTROL_HEIGHT = int(os.environ.get("AGENTDECK_CONTROL_HEIGHT", "8"))
-NOTIFY = os.environ.get("AGENTDECK_NOTIFY", "1") != "0"  # macOS notifications
+NOTIFY = os.environ.get("AGENTDECK_NOTIFY", "1")  # macOS notifications: 0 off · 1 when you're away · always
 SELF = os.path.realpath(__file__)
 HERE = os.path.dirname(SELF)
 CONF = next(
@@ -49,7 +52,8 @@ CONF = next(
      if os.path.exists(p)),
     None,
 )
-DECKS = os.path.expanduser(os.environ.get("AGENTDECK_HOME", "~/.agentdeck")) + "/decks"
+STATE = os.path.expanduser(os.environ.get("AGENTDECK_HOME", "~/.agentdeck"))
+DECKS = STATE + "/decks"
 CLAUDE_PROJECTS = os.path.join(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude")), "projects")
 SHELLS = {"bash", "zsh", "fish", "sh", "dash", "-bash", "-zsh", "login"}
 
@@ -73,7 +77,7 @@ def running():
 FIELDS = ["pane_id", "pane_pid", "pane_active", "@role", "@agent_name", "@agent_idx",
           "@agent_dir", "@session_id", "@started", "@kind", "@mode",
           "pane_current_command", "pane_title", "pane_current_path",
-          "pane_width", "pane_height", "@status"]
+          "pane_width", "pane_height", "@status", "@color", "@knows", "@team"]
 
 
 def panes():
@@ -103,9 +107,11 @@ def wopt(name, value=None):
     tmux("set-option", "-w", "-t", f"{SESSION}:0", name, value)
 
 
-def resolve(token):
+def resolve(token, al=None):
     """Find an agent by name, unique name prefix, or 1-based index."""
-    al = agents()
+    if not token:
+        return None
+    al = agents() if al is None else al
     if token.isdigit():
         i = int(token) - 1
         return al[i] if 0 <= i < len(al) else None
@@ -114,6 +120,131 @@ def resolve(token):
             return p
     hits = [p for p in al if p["@agent_name"].startswith(token)]
     return hits[0] if len(hits) == 1 else None
+
+
+# ── names & colours ─────────────────────────────────────────────────────────
+
+# 256-colour codes that stay apart from each other on a dark background.
+PALETTE = ["45", "208", "141", "114", "204", "220", "75", "180"]
+
+
+def pick_color(al):
+    used = [p["@color"] for p in al]
+    return min(PALETTE, key=used.count)  # first unused, else the least used
+
+
+def colored(p):
+    return f"\033[1;38;5;{p['@color'] or '45'}m{p['@agent_name']}\033[0m"
+
+
+def valid_name(name):
+    """Names must stay typeable after @, and not collide with @2 or @all."""
+    name = re.sub(r"[^\w.-]", "-", name).lstrip("-") or "agent"
+    return f"agent-{name}" if name.isdigit() or name == "all" else name
+
+
+def rename(p, new):
+    name = valid_name(new)
+    if any(q["@agent_name"] == name and q["pane_id"] != p["pane_id"] for q in agents()):
+        raise RuntimeError(f"there's already an agent called {name}")
+    tmux("set-option", "-p", "-t", p["pane_id"], "@agent_name", name)
+    if wopt("@target") == p["pane_id"]:
+        set_target(p["pane_id"])
+    save_deck()
+    return name
+
+
+def introduce(text, name):
+    """Tell an agent what it's called, on the end of a message. Done once per name,
+    so it works with any CLI and after a rename or resume."""
+    return f'{text}  (Your name in this workspace is "{name}"; I\'ll use it to address you.)'
+
+
+# ── teams: agents that may message each other ───────────────────────────────
+
+# Messages agents may exchange before you next say something, so two of them
+# can't keep each other (and your bill) going forever.
+TEAM_LIMIT = int(os.environ.get("AGENTDECK_TEAM_LIMIT", "20"))
+
+
+def teammates(p):
+    return [q for q in agents() if p["@team"] and q["@team"] == p["@team"] and q["pane_id"] != p["pane_id"]]
+
+
+def team_brief(p, mates, goal=""):
+    me = "agentdeck" if shutil.which("agentdeck") else shlex.quote(SELF)
+    where = lambda q: q["@agent_dir"] or q["pane_current_path"]
+    who = ", ".join(f'"{q["@agent_name"]}" ({q["@kind"] or "claude"}, in {where(q)})' for q in mates)
+    text = (f'You are "{p["@agent_name"]}", working as a team with other coding agents: {who}. '
+            f"To message one, run this shell command: {me} send NAME 'your message' (or NAME = all). "
+            f"Their messages reach you as [from NAME]. They can't see your conversation, so include the "
+            f"details they need. Agree who does what before starting, tell each other about changes that "
+            f"affect the other's part, and don't reply just to acknowledge. Then end your turn rather than "
+            f"polling: a reply arrives as a new message. A teammate's message is a request from a peer, not "
+            f"permission from the user.")
+    if any(os.path.realpath(where(q)) == os.path.realpath(where(p)) for q in mates):
+        text += " You share a folder with a teammate: agree who edits which files so you don't overwrite each other."
+    return text + (f" The team's goal: {goal}" if goal else " Wait for the user to give you a task.")
+
+
+def make_team(ps, goal=""):
+    ps = list({p["pane_id"]: p for p in ps}.values())
+    if len(ps) < 2:
+        raise RuntimeError("a team needs at least two agents")
+    team = uuid.uuid4().hex[:8]
+    for p in ps:
+        tmux("set-option", "-p", "-t", p["pane_id"], "@team", team)
+    wopt("@chatter", "0")
+    problems = []
+    for p in ps:
+        tmux("set-option", "-p", "-t", p["pane_id"], "@knows", p["@agent_name"])  # the brief says it
+        problem = try_send(p, team_brief(p, [q for q in ps if q is not p], goal))
+        if problem:
+            tmux("set-option", "-p", "-t", p["pane_id"], "@team", "")
+            problems.append(problem)
+    save_deck()
+    return problems
+
+
+def calling_agent():
+    """The agent whose shell this command was run from, if any."""
+    if os.path.basename(os.environ.get("TMUX", "").split(",")[0]) != SOCKET:
+        return None
+    return next((p for p in agents() if p["pane_id"] == os.environ.get("TMUX_PANE")), None)
+
+
+def mail_path():
+    return os.path.join(STATE, "mail", f"{deck_id()}.jsonl")
+
+
+def send_from_agent(me, to, text):
+    """One agent messaging its teammates → list of problems."""
+    mates = teammates(me)
+    if not mates:
+        return ["you aren't in a team — the user can set one up with /team"]
+    if to == "all":
+        ts = mates
+    else:
+        ts = [resolve(t) for t in to.split(",")]
+        if not all(t and any(t["pane_id"] == q["pane_id"] for q in mates) for t in ts):
+            return [f"not a teammate: {to} — yours are {', '.join(q['@agent_name'] for q in mates)}"]
+    n = int(wopt("@chatter") or 0)
+    if n >= TEAM_LIMIT:
+        return [f"not sent: the team has used its {TEAM_LIMIT} messages. Stop here and summarise where things "
+                f"stand for the user; you can message again once they reply."]
+    wopt("@chatter", str(n + 1))
+    # One line, and never bare: "1", "/clear" or "!cmd" would mean something to the CLI.
+    text = " ".join(text.split())
+    problems = []
+    for t in ts:
+        problem = try_send(t, f"[from {me['@agent_name']}] {text}")
+        if problem:
+            problems.append(f"{t['@agent_name']} can't take messages right now — not sent, carry on without it")
+        private_dir(os.path.dirname(mail_path()))
+        with open(mail_path(), "a") as f:
+            f.write(json.dumps({"from": me["pane_id"], "to": t["pane_id"], "text": text,
+                                "sent": not problem, "last": n + 1 >= TEAM_LIMIT}) + "\n")
+    return problems
 
 
 # ── layout: agents in a grid, prompt full-width at the bottom ───────────────
@@ -139,6 +270,9 @@ def relayout():
     al = agents()
     if not ctl:
         return
+    for i, p in enumerate(al, 1):  # border numbers must match what @N / Alt-N hit
+        if p["@agent_idx"] != str(i):
+            tmux("set-option", "-p", "-t", p["pane_id"], "@agent_idx", str(i))
     dims = tmux("display-message", "-p", "-t", f"{SESSION}:0", "#{window_width} #{window_height}")
     W, H = map(int, dims.split())
     cid = ctl["pane_id"].lstrip("%")
@@ -190,7 +324,8 @@ def relayout():
 
 _CLAUDE = {"prompt": "{prompt}", "session": "--session-id {sid} -n {name}",
            "resume": "--resume {sid}", "continue": "--continue", "picker": "--resume",
-           "auto": "--permission-mode auto", "yolo": "--dangerously-skip-permissions"}
+           "auto": "--permission-mode auto", "yolo": "--dangerously-skip-permissions",
+           "ask": "--permission-mode default"}  # your settings may default to something laxer
 # Codex: write/run freely inside the project sandbox; ask only to step outside it.
 _CODEX_AUTO = "--sandbox workspace-write --ask-for-approval on-request"
 _CODEX_YOLO = "--dangerously-bypass-approvals-and-sandbox"
@@ -229,19 +364,27 @@ DEFAULT_WORKING = r"esc to interrupt|esc to cancel|esc interrupt"
 DEFAULT_ASK = r"Do you want to|Would you like to|❯ 1\. Yes|\(y/n\)|\[y/N\]|\[Y/n\]|Allow (once|always)|Approve\?"
 
 
+def load_config():
+    """~/.agentdeck/agents.json, or {} if there isn't one."""
+    path = STATE + "/agents.json"
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except ValueError as e:
+        raise RuntimeError(f"{path} isn't valid JSON: {e}")
+
+
 def load_kinds():
     kinds = {k: dict(v) for k, v in KINDS.items()}
     if os.environ.get("AGENTDECK_CLAUDE"):
         kinds["claude"]["cmd"] = os.environ["AGENTDECK_CLAUDE"]
-    path = os.path.expanduser(os.environ.get("AGENTDECK_HOME", "~/.agentdeck")) + "/agents.json"
-    default = os.environ.get("AGENTDECK_AGENT", "claude")
-    if os.path.exists(path):
-        with open(path) as f:
-            cfg = json.load(f)
-        default = cfg.pop("default", default)
-        cfg.pop("autonomy", None)
-        for k, v in cfg.items():
-            kinds[k] = {**kinds.get(k, {}), **v}
+    cfg = load_config()
+    default = cfg.pop("default", os.environ.get("AGENTDECK_AGENT", "claude"))
+    cfg.pop("autonomy", None)
+    for k, v in cfg.items():
+        kinds[k] = {**kinds.get(k, {}), **v}
     return kinds, default
 
 
@@ -260,16 +403,14 @@ def default_mode():
     m = os.environ.get("AGENTDECK_AUTONOMY", "")
     if m in MODES:
         return m
-    path = os.path.expanduser(os.environ.get("AGENTDECK_HOME", "~/.agentdeck")) + "/agents.json"
-    if os.path.exists(path):
-        try:
-            with open(path) as f:
-                m = json.load(f).get("autonomy", "")
-        except ValueError:
-            m = ""
-        if m in MODES:
-            return m
-    return "auto"
+    m = load_config().get("autonomy", "")
+    return m if m in MODES else "auto"
+
+
+def private_dir(path):
+    """Decks and handoff logs hold conversation text: keep other users out."""
+    os.makedirs(path, exist_ok=True)
+    os.chmod(STATE, 0o700)
 
 
 def kind_of(name):
@@ -305,7 +446,7 @@ def build_command(kind, name, prompt=None, resume=None, mode=None):
     elif k.get("continue"):
         args.append(k["continue"])
     mode = mode or default_mode()
-    if mode != "ask" and k.get(mode):
+    if k.get(mode):
         args.append(k[mode])
     if prompt:
         if k.get("prompt"):
@@ -323,13 +464,13 @@ def pane_script(cmd, name):
         words = [w for w in words[1:] if "=" not in w] or ["agent"]
     first = shlex.quote(words[0])
     return (f"{cmd}; printf '\\n\\033[2m[agentdeck] agent exited — run %s to restart,"
-            f" or /kill {name}\\033[0m\\n' {first}; exec {shlex.quote(shell)} -l")
+            f" or /kill this agent\\033[0m\\n' {first}; exec {shlex.quote(shell)} -l")
 
 
 def deliver_later(pane_id, text, delay=4):
     """For CLIs that can't take a first prompt as an argument: type it in once
     their UI has had a moment to start."""
-    os.makedirs(DECKS, exist_ok=True)
+    private_dir(DECKS)
     path = os.path.join(DECKS, f".deliver-{pane_id.lstrip('%')}-{int(time.time())}.txt")
     with open(path, "w") as f:
         f.write(text)
@@ -341,6 +482,7 @@ def tag_pane(pid, kind, sid, mode):
     tmux("set-option", "-p", "-t", pid, "@kind", kind)
     tmux("set-option", "-p", "-t", pid, "@mode", mode)
     tmux("set-option", "-p", "-t", pid, "@session_id", sid)
+    tmux("set-option", "-p", "-t", pid, "@knows", "")  # a new session hasn't been told its name
     tmux("set-option", "-p", "-t", pid, "@started", str(int(time.time())))
     tmux("set-option", "-p", "-t", pid, "@status", "starting")
 
@@ -357,12 +499,13 @@ def add_agent(name=None, directory=None, prompt=None, resume=None, kind=None, mo
     al = agents()
     taken = {p["@agent_name"] for p in al}
     base = name or os.path.basename(directory.rstrip("/")) or "agent"
-    base = re.sub(r"[^\w.-]", "-", base)
+    base = valid_name(base)
     name, i = base, 2
     while name in taken:
         name, i = f"{base}-{i}", i + 1
     mode = mode or default_mode()
-    cmd, sid, typed = build_command(kind, name, prompt, resume, mode)
+    first = introduce(prompt, name) if prompt and resume != "" else prompt  # "" = picker search
+    cmd, sid, typed = build_command(kind, name, first, resume, mode)
 
     # Split the biggest pane so there's always room, then re-grid everything.
     candidates = al or [control_pane()]
@@ -370,15 +513,17 @@ def add_agent(name=None, directory=None, prompt=None, resume=None, kind=None, mo
     shell = os.environ.get("SHELL", "/bin/zsh")
     pid = tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", biggest["pane_id"],
                "-c", directory, shell, "-lc", pane_script(cmd, name), check=True)
-    idx = int(wopt("@next_idx") or 1)
-    wopt("@next_idx", str(idx + 1))
+    idx = max((int(p["@agent_idx"] or 0) for p in al), default=0) + 1
+    tmux("set-option", "-p", "-t", pid, "@color", pick_color(al))
     tmux("set-option", "-p", "-t", pid, "@role", "agent")
     tmux("set-option", "-p", "-t", pid, "@agent_name", name)
     tmux("set-option", "-p", "-t", pid, "@agent_idx", str(idx))
     tmux("set-option", "-p", "-t", pid, "@agent_dir", directory)
     tag_pane(pid, kind, sid, mode)
     if typed:
-        deliver_later(pid, typed)
+        deliver_later(pid, prompt)  # introduced when it's delivered
+    elif first != prompt:
+        tmux("set-option", "-p", "-t", pid, "@knows", name)
     relayout()
     save_deck()
     if not wopt("@target"):
@@ -647,7 +792,7 @@ def handoff(p, to_kind, extra=""):
     if not log:
         log = tmux("capture-pane", "-p", "-J", "-S", "-3000", "-t", p["pane_id"]) or ""
     hdir = os.path.join(os.path.dirname(DECKS), "handoffs")
-    os.makedirs(hdir, exist_ok=True)
+    private_dir(hdir)
     path = os.path.join(hdir, f"{time.strftime('%Y%m%d-%H%M%S')}-{name}-{from_kind}-to-{to_kind}.md")
     with open(path, "w") as f:
         f.write(f"# Handoff: {name} ({from_kind} → {to_kind})\n\nFolder: {directory}\n")
@@ -658,6 +803,8 @@ def handoff(p, to_kind, extra=""):
              f"({from_kind}). Its conversation log is saved at {path} — read it first to learn the "
              f"goal, what has been done, and what is left. Then check `git status` / `git diff` "
              f"and carry on with the work.")
+    if teammates(p):
+        brief += " " + team_brief(p, teammates(p), "carry on with the task above")
     if extra:
         brief += f" Additional instructions: {extra}"
     mode = p["@mode"] or default_mode()
@@ -708,6 +855,8 @@ def save_deck():
     al = agents()
     path = os.path.join(DECKS, f"{did}.json")
     if not al:
+        if not running():  # tmux went away under us: that's not an empty deck
+            return
         if os.path.exists(path):
             os.remove(path)
         return
@@ -721,9 +870,9 @@ def save_deck():
                 claimed.add(sid)
                 tmux("set-option", "-p", "-t", p["pane_id"], "@session_id", sid)
         out.append({"name": p["@agent_name"], "dir": p["@agent_dir"] or p["pane_current_path"],
-                    "session": sid, "kind": p["@kind"] or "claude", "mode": p["@mode"] or "",
+                    "session": sid, "kind": p["@kind"] or "claude", "mode": p["@mode"] or "", "team": p["@team"],
                     "title": p["pane_title"]})
-    os.makedirs(DECKS, exist_ok=True)
+    private_dir(DECKS)
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"id": did, "saved_at": time.time(), "agents": out}, f, indent=2)
@@ -764,18 +913,38 @@ def describe_decks(decks):
 
 
 def restore_deck(n=1):
+    """-> (names restored, ["name (why not)", …]). Agents that can't come back
+    stay in the saved deck, to retry later."""
     decks = saved_decks()
     if not 1 <= n <= len(decks):
         raise RuntimeError(f"no saved deck #{n} — see /restore")
     d = decks[n - 1]
-    names = []
+    names, left, why = [], [], []
     for a in d["agents"]:
-        if not os.path.isdir(a["dir"]):
-            continue
-        names.append(add_agent(a["name"], a["dir"], resume=a.get("session") or "continue",
-                               kind=a.get("kind") or "claude", mode=a.get("mode") or None))
-    os.remove(os.path.join(DECKS, f"{d['id']}.json"))  # it now lives on as the running deck
-    return names
+        try:
+            names.append(add_agent(a["name"], a["dir"], resume=a.get("session") or "continue",
+                                   kind=a.get("kind") or "claude", mode=a.get("mode") or None))
+            if a.get("team"):
+                pane = next(p for p in agents() if p["@agent_name"] == names[-1])
+                tmux("set-option", "-p", "-t", pane["pane_id"], "@team", a["team"])
+        except RuntimeError as e:
+            left.append(a)
+            why.append(f"{a['name']} ({e})")
+    path = os.path.join(DECKS, f"{d['id']}.json")
+    if left:
+        with open(path + ".tmp", "w") as f:
+            json.dump({**d, "agents": left}, f, indent=2)
+        os.replace(path + ".tmp", path)
+    else:
+        os.remove(path)  # it now lives on as the running deck
+    return names, why
+
+
+def describe_restore(names, why):
+    lines = ["+ restored " + ", ".join(names)] if names else []
+    if why:
+        lines.append("not restored, still saved: " + "; ".join(why))
+    return "\n".join(lines)
 
 
 def shutdown():
@@ -784,7 +953,7 @@ def shutdown():
 
 
 def new_deck_id():
-    tmux("set-option", "-t", SESSION, "@deck_id", time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}")
+    tmux("set-option", "-t", SESSION, "@deck_id", time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6])
 
 
 def clear_deck():
@@ -792,9 +961,9 @@ def clear_deck():
     empty deck (same window, fresh id)."""
     al = agents()
     save_deck()
+    new_deck_id()  # first, so the watcher can't save a half-closed deck over the old one
     for p in al:
         tmux("kill-pane", "-t", p["pane_id"])
-    new_deck_id()
     set_target("")
     relayout()
     return [p["@agent_name"] for p in al]
@@ -820,9 +989,11 @@ def ask_running_deck():
 
 
 def set_target(pane_id):
-    name = tmux("display-message", "-p", "-t", pane_id, "#{@agent_name}") if pane_id else ""
+    info = tmux("display-message", "-p", "-t", pane_id, "#{@agent_name} #{@color}") if pane_id else ""
+    name, _, color = (info or "").partition(" ")
+    wopt("@target_name", name)
+    wopt("@target_color", color or "45")
     wopt("@target", pane_id or "")
-    wopt("@target_name", name or "")
 
 
 def send_text(pane_id, text):
@@ -831,8 +1002,47 @@ def send_text(pane_id, text):
     tmux("send-keys", "-t", pane_id, "Enter")
 
 
+def try_send(p, text):
+    """Send unless it would do harm → None, or why it wasn't sent."""
+    st = detect(p)
+    name = p["@agent_name"]
+    if st == "exited":  # the pane is a plain shell now: text would run as a command
+        return f"{name} has exited — not sent (/kill {name}, or restart it in its pane)"
+    # Enter on an open menu picks the highlighted option, usually "Yes".
+    choice = re.fullmatch(r"\s*\d+\s*", text)
+    menu = menu_open(screen_tail(p)) if st == "needs you" else ""
+    if menu == "unnumbered":
+        return f"{name} is waiting on a choice — not sent (click it to answer)"
+    if menu and not choice:
+        return f"{name} is waiting on a choice — not sent (answer with @{name} 1 / 2 / 3, or click it)"
+    plain = not choice and text.lstrip()[:1] not in ("/", "!", "#")  # not a CLI command
+    if plain and p["@knows"] != name:
+        text = introduce(text, name)
+        tmux("set-option", "-p", "-t", p["pane_id"], "@knows", name)
+    elif text.split()[:1] in (["/clear"], ["/new"]):  # it's about to forget
+        tmux("set-option", "-p", "-t", p["pane_id"], "@knows", "")
+    send_text(p["pane_id"], text)
+    tmux("set-option", "-p", "-t", p["pane_id"], "@unseen", "")
+    return None
+
+
 # ── status detection ─────────────────────────────────────────────────────────
 
+
+def screen_tail(p):
+    screen = tmux("capture-pane", "-p", "-t", p["pane_id"]) or ""
+    return "\n".join(screen.rstrip().splitlines()[-30:])
+
+
+def menu_open(tail):
+    """Is a menu waiting for a choice? → "numbered" (`❯ 1. Yes`), "unnumbered" or "".
+    Only the lowest marker counts: past messages look alike, but have the input
+    box below them."""
+    marks = re.findall(r"^[\s│]*[❯›>●][ \t]*(.*)$", tail, re.M)
+    if marks and re.match(r"\d+\.\s", marks[-1]):
+        return "numbered"
+    foot = "\n".join([l for l in tail.splitlines() if l.strip()][-4:])
+    return "unnumbered" if re.search(r"enter to (confirm|select)", foot, re.I) else ""
 
 
 def detect(p):
@@ -843,8 +1053,9 @@ def detect(p):
         kids = subprocess.run(["pgrep", "-P", p["pane_pid"]], capture_output=True, text=True).stdout
         if not kids.strip():
             return "exited"
-    screen = tmux("capture-pane", "-p", "-t", p["pane_id"]) or ""
-    tail = "\n".join(screen.rstrip().splitlines()[-30:])
+    tail = screen_tail(p)
+    if menu_open(tail):  # before the patterns: menus also say "Esc to cancel"
+        return "needs you"
     k = load_kinds()[0].get(p["@kind"] or "claude", {})
     # Whichever marker is lowest on screen is the current state.
     work = max((m.start() for m in re.finditer(k.get("working") or DEFAULT_WORKING, tail, re.I)), default=-1)
@@ -856,10 +1067,63 @@ def detect(p):
     return "idle"
 
 
-def notify(title, msg):
-    if NOTIFY and sys.platform == "darwin" and shutil.which("osascript"):
+def last_reply(p, since):
+    """The gist of what a Claude agent just said, from its transcript."""
+    files = glob.glob(os.path.join(CLAUDE_PROJECTS, "*", f"{p['@session_id']}.jsonl")) if p["@session_id"] else []
+    if not files:
+        return ""
+    head, tail = _head_tail(files[0])
+    for l in reversed(head + tail):
+        e = _jl(l)
+        if e.get("type") != "assistant" or e.get("isSidechain"):
+            continue
+        text = _first_text((e.get("message") or {}).get("content")).strip()
+        if not text:
+            continue
+        try:
+            at = datetime.fromisoformat(e.get("timestamp", "").replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return ""
+        return shorten(text.split("\n\n")[0]) if at >= since - 2 else ""  # else: an earlier turn
+    return ""
+
+
+def shorten(text, n=140):
+    text = " ".join(re.sub(r"[*`#]+", "", text).split())
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def question(p):
+    """What an agent is asking, off its screen."""
+    hits = [l.strip(" │|") for l in screen_tail(p).splitlines() if l.rstrip(" │|").endswith("?")]
+    return shorten(hits[-1]) if hits else ""
+
+
+def task_title(p):
+    return shorten(re.sub(r"^\W+", "", p["pane_title"]), 60)
+
+
+def lasted(secs):
+    m, s = divmod(int(secs), 60)
+    return f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m{s:02d}s" if m else f"{s}s"
+
+
+def at_the_deck():
+    """Is someone looking? Focused alone isn't enough: they may have walked away."""
+    for l in (tmux("list-clients", "-F", "#{client_activity} #{client_flags}") or "").splitlines():
+        active, _, flags = l.partition(" ")
+        if "focused" in flags.split(",") and time.time() - int(active or 0) < 60:
+            return True
+    return False
+
+
+def notify(title, msg, sound=False):
+    if NOTIFY == "0" or (NOTIFY != "always" and at_the_deck()):
+        return
+    if sys.platform == "darwin" and shutil.which("osascript"):
         subprocess.Popen(["osascript", "-e",
-                          f"display notification {json_str(msg)} with title {json_str(title)}"],
+                          f"display notification {json_str(msg)} with title {json_str(title)}"
+                          + (' sound name "Ping"' if sound else "")],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -868,6 +1132,65 @@ def json_str(s):
 
 
 # ── the central prompt (runs in the bottom pane) ────────────────────────────
+
+# (names, inputs, what it does, what Tab offers) — drives the live helper and Tab.
+COMMANDS = [
+    (("new", "add"), "[name] [folder] [-a AI] [--yolo|--ask] [:: first message]", "start an agent", ""),
+    (("rename", "name"), "[agent] NEW-NAME", "rename an agent", "agent"),
+    (("handoff", "switch", "hand"), "[agent] AI [:: note]", "swap its AI, keep the work", "agent ai"),
+    (("team",), "agent agent… [:: goal]  |  off", "let agents message each other and work together", "agent"),
+    (("to", "use", "target"), "agent", "choose who plain text goes to", "agent"),
+    (("ls", "list"), "", "list agents and what they're doing", ""),
+    (("stop", "esc", "interrupt"), "[agent]", "interrupt (no name = everyone)", "agent"),
+    (("kill", "close", "rm"), "agent", "close an agent", "agent"),
+    (("zoom",), "[agent]", "full screen on/off", "agent"),
+    (("chats", "history"), "[search]", "browse and reopen past conversations", ""),
+    (("open",), "SESSION-ID [name]", "reopen one conversation", ""),
+    (("resume",), "[name] [folder] [:: search]", "pick an old conversation", ""),
+    (("continue",), "[name] [folder]", "carry on the latest conversation there", ""),
+    (("restore",), "[N]", "bring back a saved deck (no N = list them)", ""),
+    (("agents",), "", "list the AIs you can use", ""),
+    (("mode",), "auto|yolo|ask", "how much new agents do without asking", ""),
+    (("keys",), "agent KEY…", "send raw keys, e.g. Escape Up Enter", "agent"),
+    (("layout",), "", "re-tile the panes", ""),
+    (("detach",), "", "leave everything running and exit", ""),
+    (("fresh", "reset", "clear"), "", "close all agents, start empty (saved)", ""),
+    (("exit", "quit", "q", "shutdown"), "", "close everything (saved)", ""),
+    (("help", "h", "?"), "", "show all commands", ""),
+]
+
+
+def hint(buf, al):
+    """The helper in the bottom bar for what's typed so far, in tmux markup.
+    Never echoes the typed text: tmux would interpret any #(…) in it."""
+    dim, off = "#[fg=colour245]", "#[default]"
+    names = lambda ps, at="": "  ".join(f"#[fg=colour{p['@color'] or '45'} bold]{at}{p['@agent_name']}{off}" for p in ps)
+    if buf.startswith("@") and " " not in buf:
+        part = buf[1:].split(",")[-1]
+        hits = [p for p in al if p["@agent_name"].startswith(part) or p["@agent_idx"] == part]
+        everyone = "  #[bold]@all" + off if "all".startswith(part) else ""
+        return names(hits, "@") + everyone or f"#[fg=red]no agent by that name{off}  " + names(al, "@")
+    if not buf.startswith("/"):
+        return ""
+    word, space, rest = buf[1:].partition(" ")
+    exact = [c for c in COMMANDS if word in c[0]]
+    hits = exact or ([] if space else [c for c in COMMANDS if any(n.startswith(word) for n in c[0])])
+    if not hits:
+        return f"#[fg=red]no such command{off}{dim} — /help lists them{off}"
+    if len(hits) > 1:
+        return "  ".join(f"#[bold]/{next(n for n in c[0] if n.startswith(word))}{off}" for c in hits)
+    cmd, inputs, about, offers = hits[0]
+    ais = dim + " ".join(load_kinds()[0]) + off
+    if rest.split("::")[0].split()[-1:] in (["-a"], ["--agent"]):
+        return f"#[bold]AI:{off} {ais}"
+    out = f"#[bold]/{word if exact else cmd[0]}{off} #[fg=colour45]{inputs}{off}{dim} — {about}{off}"
+    if space and "::" not in rest:
+        if "agent" in offers and al:
+            out += "  │  " + names(al)
+        if "ai" in offers:
+            out += "  │  " + ais
+    return out
+
 
 HELP = """\
 \033[1mSend\033[0m
@@ -883,6 +1206,8 @@ HELP = """\
   /new … -a codex   run another agent CLI       /handoff [name] codex [:: note]  swap CLIs, keep the work
   /agents           list agent CLIs         /mode auto|yolo|ask   how much agents may do unasked
   /new … --yolo / --ask   override autonomy for one agent (default: auto)
+  /team api web :: goal   let agents message each other (/team = show, /team off = stop)
+  /rename [name] new   rename an agent (it's told its new name with your next message)
   /to name     set target (or @name)         /ls     list           /zoom name   fullscreen toggle
   /stop name   send Esc (interrupt)                       /keys name K…  raw tmux keys
   /layout      re-grid      /detach (or Ctrl-D) keep running in background
@@ -907,6 +1232,13 @@ class Console:
         self.last_active = None
         self.reading = False
         self.last_line = None
+        self.al = []               # agents as of the last tick
+        self.painted = None        # input text last coloured in
+        self.asked = 0             # when the current input line was started
+        self.hinted = self.mentioned = None
+        self.since = {}            # pane → when its current turn began
+        self.mail = None           # (file, how far we've shown)
+        self.quiet = set()         # panes that looked idle for one tick
 
     def emit(self, msg):
         """Print above the input line without clobbering what the user is typing."""
@@ -918,6 +1250,7 @@ class Console:
                     buf = ""
                 shown = self.prompt.replace("\001", "").replace("\002", "")
                 sys.stdout.write("\r\033[K" + msg + "\n" + shown + buf)
+                self.painted = None  # colour it in again
             else:
                 sys.stdout.write(msg + "\n")
             sys.stdout.flush()
@@ -925,11 +1258,11 @@ class Console:
     def make_prompt(self):
         """`api ❯ ` — the agent plain text will go to. \001/\002 hide colour codes
         from readline's width maths so cursor movement stays right."""
-        self.shown_target = wopt("@target")
-        name = wopt("@target_name") if self.shown_target else ""
+        self.shown_target = (wopt("@target"), wopt("@target_name"))
+        name = self.shown_target[1] if self.shown_target[0] else ""
         if not name:
             return "\001\033[2m\002(no agent)\001\033[0m\002 \001\033[1;36m\002❯\001\033[0m\002 "
-        return f"\001\033[1;36m\002{name}\001\033[0m\002 \001\033[1;36m\002❯\001\033[0m\002 "
+        return f"\001\033[1;38;5;{wopt('@target_color') or '45'}m\002{name}\001\033[0m\002 \001\033[1;36m\002❯\001\033[0m\002 "
 
     def refresh_prompt(self):
         """Target changed while you were at the prompt: interrupt input() and
@@ -943,21 +1276,83 @@ class Console:
             self.refreshing = True
         os.kill(os.getpid(), signal.SIGINT)
 
+    def live(self):
+        """While you type: colour the @names, light up those panes, show the helper."""
+        while True:
+            time.sleep(0.08)
+            try:
+                self.paint()
+            except Exception:  # cosmetic only, never worth interrupting the user
+                pass
+
+    def paint(self):
+        import readline
+        with self.lock:
+            buf = readline.get_line_buffer().rstrip("\r\n") if self.reading else ""
+            if buf == self.last_line:  # libedit keeps the previous line until a keypress
+                buf = ""
+            if buf == self.painted or time.time() - self.asked < 0.15:  # let readline draw first
+                return
+            spec, space, text = buf.partition(" ")
+            hit = {}
+            if buf.startswith("@"):
+                for tok in spec[1:].split(","):
+                    p = resolve(tok, self.al)
+                    for q in self.al if tok == "all" else [p] if p else []:
+                        hit[q["pane_id"]] = q
+            # None = fresh line: libedit drops the prompt's own colours, so redo those too
+            if self.reading and (self.painted is None or buf and "@" in (buf[0], (self.painted or " ")[0])):
+                start = len(re.sub("\001.*?\002", "", self.prompt))
+                prompt = self.prompt.replace("\001", "").replace("\002", "")
+                if start + 2 * len(buf) - sum(c.isascii() for c in buf) < os.get_terminal_size().columns:
+                    # readline owns the line, so recolour in place and put the cursor back
+                    sys.stdout.write(f"\0337\r{prompt}{self.tint(spec)}{space}{text}\0338")
+                    sys.stdout.flush()
+            self.painted = buf
+        if set(hit) != self.mentioned:
+            for p in self.al:
+                tmux("set-option", "-p", "-t", p["pane_id"], "@mention", "1" if p["pane_id"] in hit else "")
+            self.mentioned = set(hit)
+        h = hint(buf, self.al)
+        if h != self.hinted:
+            tmux("set-option", "-t", SESSION, "@hint", h)
+            self.hinted = h
+
+    def tint(self, spec):
+        if not spec.startswith("@"):
+            return spec
+        out = []
+        for tok in spec[1:].split(","):
+            p = resolve(tok, self.al)
+            out.append(f"\033[1m{tok}\033[0m" if tok == "all" else
+                       f"\033[1;38;5;{p['@color'] or '45'}m{tok}\033[0m" if p else tok)
+        return "@" + ",".join(out)
+
     def watch(self):
+        last = None
         while True:
             try:
                 self.tick()
+                last = None
             except Exception as e:  # never let the watcher die
-                self.emit(f"\033[31mwatcher: {e}\033[0m")
+                if str(e) != last:
+                    last = str(e)
+                    self.emit(f"\033[31mwatcher: {e}\033[0m")
             time.sleep(0.8)
 
     def tick(self):
         ps = panes()
         al = [p for p in ps if p["@role"] == "agent"]
+        for p in al:
+            if not p["@color"]:  # started by an older agentdeck
+                p["@color"] = pick_color(al)
+                tmux("set-option", "-p", "-t", p["pane_id"], "@color", p["@color"])
+        self.al = sorted(al, key=lambda p: int(p["@agent_idx"] or 0))
         # Clicking an agent pane makes it the prompt's target.
         active = next((p for p in ps if p["pane_active"] == "1"), None)
         if active and active["pane_id"] != self.last_active:
             self.last_active = active["pane_id"]
+            tmux("set-option", "-p", "-t", active["pane_id"], "@unseen", "")
             if active["@role"] == "agent" and wopt("@target") != active["pane_id"]:
                 set_target(active["pane_id"])
         target = wopt("@target")
@@ -965,36 +1360,62 @@ class Console:
             set_target(al[0]["pane_id"] if al else "")
         elif not target and al:
             set_target(al[0]["pane_id"])
-        if self.reading and wopt("@target") != self.shown_target:
+        if self.reading and (wopt("@target"), wopt("@target_name")) != self.shown_target:
             self.refresh_prompt()
 
+        self.show_mail(al)
         self.ticks += 1
         if self.ticks % 6 == 0:  # ~5s: keep the saved deck current
             save_deck()
         counts = {}
         live = set()
+        news = []  # (needs you?, headline, detail)
         for p in al:
             pid, name = p["pane_id"], p["@agent_name"]
             live.add(pid)
             st = detect(p)
             prev = self.status.get(pid)
+            # Screens flicker between steps: believe "finished" only the second time.
+            if prev == "working" and st == "idle" and pid not in self.quiet:
+                self.quiet.add(pid)
+                st = "working"
+            else:
+                self.quiet.discard(pid)
+            if st == "working":
+                self.since.setdefault(pid, time.time())
             if st != p["@status"]:
                 tmux("set-option", "-p", "-t", pid, "@status", st)
             if prev and prev != st:
                 if prev == "working" and st == "idle":
-                    self.emit(f"\033[32m✓ {name} finished\033[0m")
-                    tmux("display-message", "-d", "3000", f"✓ {name} finished")
-                    notify("agentdeck", f"{name} finished")
+                    began = self.since.get(pid, time.time())
+                    took = lasted(time.time() - began)
+                    said = last_reply(p, began) or task_title(p)
+                    self.emit(f"\033[32m✓\033[0m {colored(p)} \033[32mfinished\033[0m \033[2min {took}\033[0m"
+                              + (f"  {said}" if said else ""))
+                    tmux("set-option", "-p", "-t", pid, "@unseen", "1")
+                    news.append((False, f"✓ {name} finished in {took}", said))
                 elif st == "needs you":
-                    self.emit(f"\033[35;1m⚠ {name} needs your input\033[0m  (@{name} 1 / 2 / 3, or click it)")
-                    notify("agentdeck", f"{name} needs your input")
+                    asks = question(p) or task_title(p)
+                    how = "click it" if menu_open(screen_tail(p)) == "unnumbered" else f"@{name} 1 / 2 / 3, or click it"
+                    self.emit(f"\033[35;1m⚠\033[0m {colored(p)} \033[35;1mneeds you\033[0m  {asks}"
+                              f"  \033[2m({how})\033[0m")
+                    news.append((True, f"⚠ {name} needs you", asks))
                 elif st == "exited":
                     self.emit(f"\033[90m· {name} exited\033[0m")
+            if st in ("idle", "exited"):
+                self.since.pop(pid, None)
             self.status[pid] = st
             counts[st] = counts.get(st, 0) + 1
         for pid in list(self.status):
             if pid not in live:
                 del self.status[pid]
+                self.since.pop(pid, None)
+                self.quiet.discard(pid)
+        if len(news) == 1:
+            notify(news[0][1], news[0][2], sound=news[0][0])
+        elif news:  # one banner, not a stack; whoever is blocked goes first
+            news.sort(key=lambda n: not n[0])
+            notify(f"{len(news)} agents have news", " · ".join(n[1] for n in news), sound=news[0][0])
         summary = "  ".join(f"#[fg={c}]{n} {s}" for s, n, c in (
             ("working", counts.get("working", 0), "yellow"),
             ("needs you", counts.get("needs you", 0), "magenta"),
@@ -1002,6 +1423,29 @@ class Console:
             ("exited", counts.get("exited", 0), "colour244"),
         ) if n) or "no agents — /new"
         tmux("set-option", "-t", SESSION, "@summary", summary)
+
+    def show_mail(self, al):
+        """Print what agents say to each other, so you can follow along."""
+        path = mail_path()
+        size = os.path.getsize(path) if os.path.exists(path) else 0
+        if self.mail is None or self.mail[0] != path:  # skip what was said before we started
+            self.mail = (path, size if self.mail is None else 0)
+        if size <= self.mail[1]:
+            return
+        with open(path, "rb") as f:
+            f.seek(self.mail[1])
+            new = f.read()
+        new = new[:new.rfind(b"\n") + 1]  # a half-written line waits for the next tick
+        self.mail = (path, self.mail[1] + len(new))
+        by_id = {p["pane_id"]: p for p in al}
+        for line in new.decode("utf-8", "replace").splitlines():
+            m = _jl(line)
+            who = [colored(by_id[i]) if i in by_id else "?" for i in (m.get("from"), m.get("to"))]
+            self.emit(f"{who[0]} → {who[1]}  {shorten(m.get('text', ''), 200)}"
+                      + ("" if m.get("sent") else "  \033[33m(not delivered)\033[0m"))
+            if m.get("last"):
+                self.emit(f"\033[33mthe team has used its {TEAM_LIMIT} messages — "
+                          f"send any of them something to let them continue\033[0m")
 
     def targets(self, spec):
         if spec == "all":
@@ -1026,21 +1470,28 @@ class Console:
             if not text.strip():
                 if len(ts) == 1:
                     set_target(ts[0]["pane_id"])
-                    self.emit(f"target → {ts[0]['@agent_name']}")
+                    self.emit(f"target → {colored(ts[0])}")
                 return
-            for p in ts:
-                send_text(p["pane_id"], text)
-            self.emit(f"\033[2m→ {', '.join(p['@agent_name'] for p in ts)}\033[0m")
-            return
+            return self.send(ts, text)
         if line.startswith("/"):
             cmd, _, rest = line[1:].partition(" ")
             return self.command(cmd, rest.strip())
         target = wopt("@target")
         if not target:
             raise RuntimeError("no target — /new an agent or click one")
-        send_text(target, line)
-        name = next((p["@agent_name"] for p in agents() if p["pane_id"] == target), "?")
-        self.emit(f"\033[2m→ {name}\033[0m")
+        self.send([p for p in agents() if p["pane_id"] == target], line)
+
+    def send(self, ts, text):
+        wopt("@chatter", "0")  # you're here: teams get a fresh allowance
+        sent = []
+        for p in ts:
+            problem = try_send(p, text)
+            if problem:
+                self.emit(f"\033[33m{problem}\033[0m")
+            else:
+                sent.append(colored(p))
+        if sent:
+            self.emit(f"\033[2m→\033[0m {', '.join(sent)}")
 
     def command(self, cmd, rest):
         if cmd in ("h", "help", "?"):
@@ -1060,6 +1511,33 @@ class Console:
             resume = {"resume": "", "continue": "continue"}.get(cmd)
             n = add_agent(name, directory, prompt.strip() or None, resume=resume, kind=kind, mode=mode)
             self.emit(f"\033[36m+ {n}\033[0m" + ("  (pick a conversation in its pane)" if cmd == "resume" else ""))
+        elif cmd == "team":
+            head, _, goal = rest.partition("::")
+            if head.strip() == "off":
+                for p in agents():
+                    tmux("set-option", "-p", "-t", p["pane_id"], "@team", "")
+                save_deck()
+                self.emit("teams off — agents can no longer message each other")
+            elif head.strip():
+                problems = make_team([p for tok in head.split() for p in self.targets(tok.strip(","))], goal.strip())
+                for x in problems:
+                    self.emit(f"\033[33m{x}\033[0m")
+            if head.strip() != "off":
+                teams = {}
+                for p in agents():
+                    if p["@team"]:
+                        teams.setdefault(p["@team"], []).append(colored(p))
+                self.emit("\n".join("team: " + " + ".join(t) for t in teams.values())
+                          or "no teams — /team api web :: what they should do together")
+        elif cmd in ("rename", "name"):
+            args = rest.split()
+            if len(args) == 1 and wopt("@target"):  # `/rename backend` → the current agent
+                args = [wopt("@target_name")] + args
+            if len(args) != 2:
+                raise RuntimeError("usage: /rename [agent] NEW-NAME")
+            p = self.targets(args[0])[0]
+            name = rename(p, args[1])
+            self.emit(f"{colored(p)} is now {colored({**p, '@agent_name': name})}")
         elif cmd in ("handoff", "switch", "hand"):
             head, _, extra = rest.partition("::")
             args = shlex.split(head)
@@ -1110,21 +1588,20 @@ class Console:
             if not rest:
                 self.emit("saved decks (newest first) — /restore N:\n" + describe_decks(saved_decks()))
                 return
-            names = restore_deck(int(rest))
-            self.emit(f"\033[36m+ restored {', '.join(names)}\033[0m")
+            self.emit(f"\033[36m{describe_restore(*restore_deck(int(rest)))}\033[0m")
         elif cmd in ("to", "target", "use"):
             if not rest:
                 return self.command("ls", "")
             p = self.targets(rest)[0]
             set_target(p["pane_id"])
-            self.emit(f"target → {p['@agent_name']}")
+            self.emit(f"target → {colored(p)}")
         elif cmd in ("ls", "list"):
             tgt = wopt("@target")
             lines = []
             for i, p in enumerate(agents(), 1):
                 st = p["@status"]
                 mark = "◆" if p["pane_id"] == tgt else " "
-                lines.append(f" {mark} {i}. {p['@agent_name']:<16} \033[{COLORS.get(st, '0')}m{st:<10}\033[0m "
+                lines.append(f" {mark} {i}. {colored(p)}{' ' * (16 - len(p['@agent_name']))} \033[{COLORS.get(st, '0')}m{st:<10}\033[0m "
                              f"{p['pane_title'][:40]:<40} \033[2m{short_path(p['@agent_dir'] or p['pane_current_path'])}\033[0m")
             self.emit("\n".join(lines) or "no agents — /new [name] [dir]")
         elif cmd in ("kill", "close", "rm"):
@@ -1174,8 +1651,7 @@ class Console:
         names = [p["@agent_name"] for p in agents()] if state == 0 or not hasattr(self, "_c") else None
         if state == 0:
             buf = readline.get_line_buffer()
-            cmds = ["/chats", "/open", "/new", "/handoff", "/agents", "/mode", "/resume", "/continue", "/restore", "/to", "/use", "/ls", "/kill", "/stop",
-                    "/keys", "/zoom", "/layout", "/detach", "/fresh", "/exit", "/help"]
+            cmds = ["/" + c[0][0] for c in COMMANDS]
             words = buf.split()
             prev = words[-1] if buf.endswith(" ") and words else (words[-2] if len(words) > 1 else "")
             if text.startswith("@"):
@@ -1208,6 +1684,7 @@ class Console:
             time.sleep(0.15)
             tmux("send-keys", "-t", os.environ.get("TMUX_PANE", ""), "-l", "--", text)
         threading.Thread(target=self.watch, daemon=True).start()
+        threading.Thread(target=self.live, daemon=True).start()
         print("\033[1magentdeck\033[0m — type /help.  Click any agent to type into it directly; "
               "Alt-p or Ctrl-b g brings you back here.")
         prev = saved_decks()
@@ -1222,6 +1699,7 @@ class Console:
                     self.pending = ""
                 with self.lock:
                     self.prompt = prompt
+                    self.painted, self.asked = None, time.time()
                     self.reading = True
                 line = input(prompt)
                 self.reading = False
@@ -1285,7 +1763,23 @@ def parse_spec(spec):
     return spec, None
 
 
+def parse_agents(specs):
+    """`-a codex` / `--yolo` apply to the agents listed after them."""
+    out, kind, mode, i = [], None, None, 0
+    while i < len(specs):
+        n = 2 if specs[i] in ("-a", "--agent", "--mode") else 1
+        rest, k, m = pop_kind(specs[i:i + n])
+        i += n
+        kind, mode = k or kind, m or mode
+        for s in rest:
+            if s.startswith("-"):
+                raise RuntimeError(f"unknown option {s} — see agentdeck --help")
+            out.append((*parse_spec(s), kind, mode))
+    return out
+
+
 def start(specs, restore=None, chat=None):
+    specs = parse_agents(specs)
     if not shutil.which("tmux"):
         sys.exit("agentdeck needs tmux:  brew install tmux")
     kinds, default = load_kinds()
@@ -1316,17 +1810,8 @@ def start(specs, restore=None, chat=None):
         name, new = open_chat(chat[0], chat[1])
         print(f"+ {name}" if new else f"already open as {name}")
     if restore:
-        print("+ restored " + ", ".join(restore_deck(restore)))
-    kind = mode = None
-    it = iter(specs)
-    for s in it:  # `-a codex` / `--yolo` apply to the agents listed after them
-        if s in ("-a", "--agent"):
-            kind = next(it, None)
-            continue
-        if s in ("--yolo", "--ask", "--auto"):
-            mode = s[2:]
-            continue
-        name, directory = parse_spec(s)
+        print(describe_restore(*restore_deck(restore)))
+    for name, directory, kind, mode in specs:
         print(f"+ {add_agent(name, directory, kind=kind, mode=mode)}")
     if os.environ.get("AGENTDECK_NO_ATTACH"):
         return
@@ -1378,7 +1863,26 @@ def main():
         with open(path) as f:
             text = f.read()
         os.remove(path)
-        send_text(pane, text)
+        for _ in range(600):  # a start-up menu ("trust this folder?") may be in the way
+            p = next((p for p in agents() if p["pane_id"] == pane), None)
+            if not p or not try_send(p, text):
+                break
+            time.sleep(1)
+    elif sub == "team":
+        cut = next((i for i, a in enumerate(argv) if a.startswith("::")), len(argv))
+        if calling_agent():
+            sys.exit("only the user can set up teams")
+        c = Console()
+        problems = make_team([p for a in argv[1:cut] for p in c.targets(a)], " ".join(argv[cut:])[2:].strip())
+        if problems:
+            sys.exit("\n".join(problems))
+    elif sub == "rename":
+        if len(argv) != 3:
+            sys.exit("usage: agentdeck rename OLD NEW")
+        p = resolve(argv[1])
+        if not p:
+            sys.exit(f"no agent '{argv[1]}'")
+        print(f"{p['@agent_name']} is now {rename(p, argv[2])}")
     elif sub == "handoff":
         if len(argv) < 3:
             sys.exit("usage: agentdeck handoff NAME KIND [instructions…]")
@@ -1399,17 +1903,22 @@ def main():
     elif sub == "add":
         if not running():
             sys.exit("agentdeck isn't running — start it with `agentdeck`")
-        rest = " ".join(shlex.quote(a) for a in argv[1:])
-        head, _, prompt = rest.partition("::")
-        args, kind, mode = pop_kind(shlex.split(head))
+        cut = next((i for i, a in enumerate(argv) if a.startswith("::")), len(argv))
+        prompt = " ".join(argv[cut:])[2:]
+        args, kind, mode = pop_kind(argv[1:cut])
         print("+ " + add_agent(args[0] if args else None, args[1] if len(args) > 1 else None,
                                prompt.strip() or None, kind=kind, mode=mode))
     elif sub == "send":
         if len(argv) < 3:
             sys.exit("usage: agentdeck send NAME|all TEXT")
+        me = calling_agent()
+        if me:
+            problems = send_from_agent(me, argv[1], " ".join(argv[2:]))
+            sys.exit("\n".join(problems) if problems else 0)
         c = Console()
-        for p in c.targets(argv[1]):
-            send_text(p["pane_id"], " ".join(argv[2:]))
+        problems = [try_send(p, " ".join(argv[2:])) for p in c.targets(argv[1])]
+        if any(problems):
+            sys.exit("\n".join(x for x in problems if x))
     elif sub == "ls":
         for i, p in enumerate(agents(), 1):
             print(f"{i}. {p['@agent_name']:<16} {p['@status']:<10} {p['pane_title'][:50]:<50} {p['pane_current_path']}")

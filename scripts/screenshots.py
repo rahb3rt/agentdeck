@@ -329,6 +329,12 @@ def main():
         type_prompt("/ls", pause=1.5)
         render("prompt", capture(), rows="prompt", title="agentdeck — central prompt")
 
+        type_prompt("/handoff ", enter=False)
+        shot = capture()
+        render("helper", shot, rows=(ROWS - 5, ROWS), title="agentdeck — command helper")
+        deck("send-keys", "-t", control(), "C-u")
+        time.sleep(0.5)
+
         # 3. mixing agents & handoff
         type_prompt("/agents", pause=1.2)
         shot = capture()
