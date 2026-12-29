@@ -46,7 +46,8 @@ git clone https://github.com/rahb3rt/agentdeck.git ~/Github/agentdeck
 
 The installer links `agentdeck` into `~/.local/bin` and installs tmux (via
 Homebrew or apt) if it's missing. To update, `git pull` in the repo; the link
-means there is nothing to reinstall. To remove it, run `./install.sh --uninstall`.
+means there is nothing to reinstall. Then run `agentdeck reload` to update a running deck
+without stopping its agents. To remove it, run `./install.sh --uninstall`.
 
 **You need:** `python3` 3.8+ (standard library only), `tmux` 3.2+, and at least
 one agent CLI on your PATH: [Claude Code](https://claude.com/claude-code)
@@ -91,7 +92,9 @@ and running `agentdeck` again brings you back.
 When an agent finishes, the prompt pane says how long it took and what it did
 (for Claude, the start of its reply; for other AIs, its task title). When one needs you, it shows the question.
 
-macOS shows the same as a notification, but only if you're away: agentdeck isn't
+macOS shows the same as a notification from **agentdeck**, under its own name and icon
+(allow it when macOS first asks; `agentdeck banner` shows a test one). Clicking it brings
+your terminal forward. You only get them when you're away: agentdeck isn't
 the focused window, or you haven't touched it for a minute. Agents that finish
 together share one notification, and only `needs you` makes a sound. Set
 `AGENTDECK_NOTIFY=always` to be notified even while you're at the deck.
@@ -106,7 +109,7 @@ The prompt always shows which agent you're talking to (`docs ❯`). Plain text g
 |---|---|
 | `some text` | sends to the current agent (the one in the prompt) |
 | `@web some text` | sends to `web` (by name, number like `@2`, or unique prefix like `@we`) |
-| `@api,tests some text` | sends to several agents |
+| `@api @tests some text` | sends to several agents (`@api,tests` works too) |
 | `@all some text` | sends to every agent |
 | `@web 1` | answers web's permission prompt (1 = yes, 2 = yes-always, 3 = no) |
 | `@web` *(alone)* | makes `web` the current agent without sending anything |
@@ -114,7 +117,15 @@ The prompt always shows which agent you're talking to (`docs ❯`). Plain text g
 | `/stop web` | presses Esc in that agent to interrupt it (`/stop` alone interrupts all) |
 
 As you type `@web`, the name turns that agent's colour and its pane label lights
-up, so you can see who you're about to talk to before pressing Enter.
+up, so you can see who you're about to talk to before pressing Enter. Everyone
+named *before* the message gets it; a name later on (`@api ask @web…`) is coloured but not sent to.
+
+Type `@` and the bottom bar suggests agents: those waiting on you first, then idle
+ones, then busy ones. The **arrow keys** move the highlight, **Tab** takes it (so does
+**Enter**, once you've used the arrows). Type a letter or two to narrow the list down.
+Upper or lower case never matters.
+
+![Suggestions for a second mention](docs/images/mentions.png)
 
 **Built-in helper:** start typing `/` or `@` and the bottom bar lists what matches,
 then the inputs that command takes:
@@ -124,6 +135,19 @@ then the inputs that command takes:
 **Naming agents:** use `NAME=FOLDER` when starting one, or `/rename web frontend`
 later (`/rename frontend` renames the current agent). Agents know their names:
 the first message you send one from the prompt ends with a short note telling it.
+
+### The main agent
+
+```
+api ❯ @main add password reset across api and web, and tell me when both are done
+```
+
+`@main` is one agent to talk to about the whole deck. It knows who the other agents are,
+hands them work, reads their screens, and can start new ones. They report back to it.
+
+- It starts the first time you use it, in the folder you ran `agentdeck` from. In an empty deck, plain text goes to it.
+- `@main` alone, or `/main`, makes it the current agent. Every other agent can still be messaged directly.
+- It can't answer another agent's permission prompts or pick its autonomy mode, and the message limit below applies to it too.
 
 ### Agents working together
 
@@ -135,7 +159,7 @@ Each agent is told who its teammates are, where they work, and how to message th
 (`agentdeck send NAME '…'`). Messages arrive marked `[from api]` and also appear in
 your prompt pane, so you can follow along. `/team` shows teams, `/team off` ends them.
 
-- Agents can only message their own teammates, and can't answer each other's permission prompts.
+- Agents can only message their own teammates (and the main agent), and can't answer each other's permission prompts.
 - A team gets 20 messages, then has to stop until you send one of your agents something (`AGENTDECK_TEAM_LIMIT`).
 - Agents in the **same folder** share files. They're told to split them up, but for bigger
   jobs give each its own `git worktree`.
@@ -149,7 +173,8 @@ exited (its pane is a shell, which would run it). agentdeck tells you who was sk
 or press **Alt-.** / **Alt-,** (or `Ctrl-b n`) to cycle. The prompt updates
 instantly, even mid-sentence, and keeps what you've typed.
 
-**Tab** completes commands, `@names` and AI names. **↑** recalls earlier
+**Tab** completes commands, `@names`, AI names, options and folders,
+and the arrows choose between them just like for `@names`. **↑** recalls earlier
 prompts (saved in `~/.agentdeck_history`).
 
 ## Choosing which AI runs where
@@ -342,7 +367,8 @@ the question.
 | **Alt-.** / **Alt-,** (or `Ctrl-b n`) | next / previous target for the prompt |
 | **Ctrl-b z** | zoom the current pane to full screen and back |
 | **Scroll wheel** | scroll back through a pane's history |
-| **Tab**, **↑**, **Ctrl-C** | complete, recall history, clear the line (in the prompt) |
+| **Arrow keys** | choose from the list while the prompt shows one; otherwise **↑** recalls history |
+| **Tab**, **Ctrl-C** | complete, clear the line (in the prompt) |
 
 > **macOS:** Alt shortcuts need your terminal to send Option as Meta.
 > In iTerm2: *Profiles → Keys → Left Option key → Esc+*. In Terminal.app:
@@ -379,6 +405,7 @@ agentdeck ls
 | `/stop [name]` | interrupt (Esc) one or all |
 | `/zoom name` | full-screen a pane |
 | `/keys name K…` | send raw keys, e.g. `/keys web Down Enter` |
+| `/main [message]` · `@main message` | talk to the main agent, which can run the others |
 | `/team A B… [:: goal]` · `/team off` | let agents message each other · stop |
 | `/rename [name] NEW` | rename an agent |
 | `/kill name` | close one agent |
@@ -399,6 +426,9 @@ agentdeck ls
 | `agentdeck rename OLD NEW` | rename an agent |
 | `agentdeck send NAME\|all TEXT` | send a message |
 | `agentdeck handoff NAME AI [NOTE]` | switch an agent's AI |
+| `agentdeck reload` · `/reload` | load a new agentdeck version; agents keep working |
+| `agentdeck read NAME` | print what's on an agent's screen |
+| `agentdeck banner` | show a test notification (macOS) |
 | `agentdeck ls` · `agentdeck agents` | list agents · list AIs |
 | `agentdeck chats [SEARCH] [--all]` · `agentdeck open ID [NAME]` | list / reopen conversations |
 | `agentdeck decks` · `agentdeck restore [N]` | list / restore saved decks |

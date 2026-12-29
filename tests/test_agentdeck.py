@@ -75,6 +75,10 @@ class DeckTest(unittest.TestCase):
     def setUp(self):
         for d in ("home", "w"):
             shutil.rmtree(os.path.join(TMP, d), ignore_errors=True)
+        os.chdir(TMP)  # where the main agent starts
+        for f in ("args.txt", "got.txt"):
+            if os.path.exists(f):
+                os.remove(f)
         ad.start([])
         self.console = ad.Console()
         self.out = []
@@ -204,6 +208,189 @@ class DeckTest(unittest.TestCase):
         self.assertTrue(wait(lambda: self.got("web").startswith("hi")))
         self.assertTrue(wait(lambda: "web" in lit()), lit())
 
+    AL = [{"pane_id": f"%{i}", "@agent_name": n, "@agent_idx": str(i), "@color": str(100 + i), "@status": st}
+          for i, (n, st) in enumerate([("api", "working"), ("web", "idle"), ("web-admin", "needs you")], 1)]
+
+    def test_split_mentions(self):
+        for line, expected in {
+            "@api @web hi there": (["api", "web"], "hi there"),
+            "@api,web hi": (["api", "web"], "hi"),
+            "@api, @web hi": (["api", "web"], "hi"),
+            "@api and @web hi": (["api", "web"], "hi"),
+            "@api and then stop": (["api"], "and then stop"),
+            "@api ask @web about it": (["api"], "ask @web about it"),
+            "@api @src/login.py is broken": (["api"], "@src/login.py is broken"),
+            "@api @wbe hi": (["api", "wbe"], "hi"),  # a typo must be reported, not sent
+            "mail bob@web.com": ([], "mail bob@web.com"),
+        }.items():
+            self.assertEqual(ad.split_mentions(line, self.AL), expected, line)
+
+    def test_suggestions(self):
+        names = lambda line: None if ad.suggest(line, self.AL) is None else [n for n, _ in ad.suggest(line, self.AL)]
+        self.assertEqual(names("@"), ["web-admin", "web", "api", "main", "all"])  # waiting, free, busy
+        self.assertEqual(names("@web"), ["web", "web-admin"])  # an exact name wins
+        self.assertEqual(names("@api @"), ["web-admin", "web"])  # not the same one twice
+        self.assertEqual(names("@api,w"), ["web-admin", "web"])
+        self.assertEqual(names("@adm"), ["web-admin"])
+        self.assertEqual(names("tell @ap"), ["api"])
+        self.assertIsNone(names("@api hello"))
+
+    def test_every_mention_is_coloured(self):
+        self.console.al = self.AL
+        line = self.console.tint("@api @web ask @web-admin, not @nobody")
+        for code in ("101mapi", "102mweb", "103mweb-admin"):
+            self.assertIn(code, line)
+        self.assertIn("@nobody", line)
+
+    def test_tab_completes_a_second_mention_and_both_get_the_message(self):
+        self.agent("api")
+        self.agent("web")
+        ctl = ad.control_pane()["pane_id"]
+        time.sleep(1.5)
+        ad.tmux("send-keys", "-t", ctl, "-l", "@ap")
+        ad.tmux("send-keys", "-t", ctl, "Tab")
+        screen = lambda: ad.tmux("capture-pane", "-e", "-p", "-t", ctl)
+        ad.tmux("send-keys", "-t", ctl, "-l", "@w")
+        ad.tmux("send-keys", "-t", ctl, "Tab")
+        ad.tmux("send-keys", "-t", ctl, "-l", "hi both")
+        lit = lambda: ad.tmux("list-panes", "-t", "deck:0", "-F", "#{@agent_name}#{@mention}").split()
+        self.assertTrue(wait(lambda: "api1" in lit() and "web1" in lit()), (lit(), screen()))
+        for n in ("api", "web"):
+            code = f"38;5;{self.pane(n)['@color']}m{n}"
+            self.assertTrue(wait(lambda: code in screen().splitlines()[-1], 3), screen())
+        ad.tmux("send-keys", "-t", ctl, "Enter")
+        self.assertTrue(wait(lambda: self.got("api").startswith("hi both") and self.got("web").startswith("hi both")),
+                        (self.got("api"), self.got("web")))
+
+    def test_case_does_not_matter(self):
+        find = lambda t, al=self.AL: (ad.resolve(t, al) or {}).get("@agent_name")
+        self.assertEqual([find("@API"), find("Web"), find("WEB-"), find("w")], ["api", "web", "web-admin", None])
+        two = [{**self.AL[0], "@agent_name": "API"}, self.AL[0]]
+        self.assertEqual([find("api", two), find("API", two), find("Api", two)], ["api", "API", None])
+        self.assertEqual([n for n, _ in ad.suggest("@ADM", self.AL)], ["web-admin"])
+        self.assertEqual(ad.split_mentions("@ALL hi", self.AL), (["all"], "hi"))
+        self.assertEqual(ad.kind_of("Codex")[0], "codex")
+        self.agent("Api")
+        self.console.run("@aPI hello")
+        self.assertTrue(wait(lambda: self.got("Api").startswith("hello")))
+        self.console.run("/RENAME api Backend")
+        self.assertEqual([p["@agent_name"] for p in ad.agents()], ["Backend"])
+
+    def test_tab_completes_everything(self):
+        os.makedirs(os.path.join(TMP, "w", "Code", "inner"))
+        self.console.al = self.AL
+        def tab(buf):
+            text = ad.re.split("[ ,]", buf)[-1]
+            return [buf[:len(buf) - len(text)] + c for c in self.console.completions(buf, text)]
+        for typed, done in {
+            "@AP": "@api ", "@api,ADM": "@api,web-admin ", "tell @ap": "tell @api ", "@al": "@all ",
+            "/HANDO": "/handoff ", "/re": "/rename ", "/kill AP": "/kill api ", "/team api ad": "/team api web-admin ",
+            "/handoff api CO": "/handoff api codex ", "/new x . -a GEM": "/new x . -a gemini ",
+            "/new x --y": "/new x --yolo ", "/mode Y": "/mode yolo ",
+            "/new x ~/w/co": "/new x ~/w/Code/", "/new x ~/w/Code/": "/new x ~/w/Code/inner/",
+            "ask AP": "ask api ",
+        }.items():
+            self.assertEqual(tab(typed), [done], typed)
+        self.assertEqual(tab("/nonsense x"), [])
+
+    def test_highlight_stays_visible_in_a_long_list(self):
+        for i, (name, _) in enumerate(ad.choices("/", [])):
+            shown = ad.re.sub(r"#\[.*?\]", "", ad.hint("/", [], sel=i, width=60))[:60]
+            self.assertIn(name, shown)
+
+    def keyboard(self):
+        """A real terminal on the deck: tmux key bindings ignore `send-keys`."""
+        import pty
+        import threading
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ["TERM"] = "xterm-256color"
+            os.execvp("tmux", ["tmux", "-L", ad.SOCKET, "attach", "-t", "deck"])
+        def drain():
+            try:
+                while os.read(fd, 65536):
+                    pass
+            except OSError:
+                pass
+        threading.Thread(target=drain, daemon=True).start()
+        self.addCleanup(os.waitpid, pid, 0)
+        self.addCleanup(os.close, fd)
+        self.assertTrue(wait(lambda: ad.tmux("list-clients")))
+        time.sleep(1.5)
+        def press(*keys):
+            for k in keys:
+                os.write(fd, {"Up": b"\x1b[A", "Down": b"\x1b[B", "Right": b"\x1b[C", "Left": b"\x1b[D",
+                              "Tab": b"\t", "Enter": b"\r"}.get(k, k.encode()))
+                time.sleep(0.4)
+        return press
+
+    def test_arrows_choose_a_mention(self):
+        for n in ("api", "docs", "web"):
+            self.agent(n)
+        ctl = ad.control_pane()["pane_id"]
+        ad.tmux("select-pane", "-t", ctl)
+        press = self.keyboard()
+        line = lambda: ad.tmux("capture-pane", "-p", "-t", ctl).rstrip().splitlines()[-1].split("❯")[-1].strip()
+        lit = lambda: ad.re.findall(r"reverse\](\S+?)#", ad.tmux("show-options", "-qv", "-t", "deck", "@hint"))
+        opened = lambda: self.assertTrue(wait(lambda: ad.tmux("show-options", "-qv", "-t", "deck", "@picking")))
+        def soon(get, want):
+            wait(lambda: get() == want)
+            self.assertEqual(get(), want)
+        press("@")
+        soon(lit, ["@api"])
+        press("Down", "Right")
+        soon(lit, ["@web"])
+        press("Up")
+        soon(lit, ["@docs"])
+        press("Tab")
+        soon(line, "@docs")
+        press("@")
+        opened()
+        press("Up", "Up", "Enter")  # Enter takes the choice, doesn't send yet
+        soon(line, "@docs @api")
+        press("hey", "Enter")
+        self.assertTrue(wait(lambda: self.got("api").startswith("hey") and self.got("docs").startswith("hey")))
+        self.assertEqual(self.got("web"), "")
+        press("x", "Up")  # no list: ordinary history
+        soon(line, "@docs @api hey")
+        press("\x15", "/re", "Enter", "yo", "Enter")
+        self.assertTrue(wait(lambda: "yo" in self.got("api")))
+        time.sleep(1)  # until the prompt is back
+        press("Up", "Up")
+        soon(line, "/re")
+        press("Up")  # a recalled line that would offer a list doesn't trap you
+        soon(line, "@docs @api hey")
+        press("\x15", "/", "r", "e")
+        soon(lit, ["/rename"])
+        press("Down", "Enter")
+        soon(line, "/resume")
+        press("\x15", "@")
+        opened()
+        press("\x7f")  # deleted again: the list closes and the arrows are history's
+        self.assertTrue(wait(lambda: not ad.tmux("show-options", "-qv", "-t", "deck", "@picking")))
+        press("Up")
+        soon(line, "@docs @api hey")
+
+    def test_arrows_reach_an_agent_untouched(self):
+        self.agent("a")
+        ad.tmux("select-pane", "-t", self.pane("a")["pane_id"])
+        press = self.keyboard()
+        ad.tmux("set-option", "-t", "deck", "@picking", "3")
+        press("Up", "Left", "Enter")
+        self.assertTrue(wait(lambda: self.got("a")))
+        self.assertEqual(self.got("a"), "\x1b[A\x1b[D\n")
+
+    def test_suggestions_follow_status_changes(self):
+        self.agent("a")
+        real = ad.detect
+        try:
+            for st in ("working", "needs you"):
+                ad.detect = lambda p: st
+                self.console.tick()
+                self.assertIn(st, ad.hint("@", self.console.al))
+        finally:
+            ad.detect = real
+
     def test_prompt_shows_the_target_in_its_colour(self):
         self.agent("api")
         ctl, api = ad.control_pane()["pane_id"], self.pane("api")
@@ -212,8 +399,7 @@ class DeckTest(unittest.TestCase):
         self.assertTrue(wait(lambda: f"38;5;{api['@color']}mapi" in last()), last())
 
     def test_helper(self):
-        al = [{"@agent_name": "api", "@agent_idx": "1", "@color": "45"},
-              {"@agent_name": "web", "@agent_idx": "2", "@color": "208"}]
+        al = self.AL[:2]
         self.assertEqual(ad.hint("plain text", al), "")
         self.assertIn("/rename", ad.hint("/re", al))
         self.assertIn("/restore", ad.hint("/re", al))
@@ -279,7 +465,68 @@ class DeckTest(unittest.TestCase):
         ad.restore_deck(1)
         self.assertEqual([q["@agent_name"] for q in ad.teammates(self.pane("a"))], ["b"])
 
+    def test_reload_restarts_the_prompt_but_not_the_agents(self):
+        self.agent("a")
+        ad.tmux("unbind-key", "-n", "Down")  # as in a deck started by an older version
+        before, ctl = self.pane("a")["pane_pid"], ad.control_pane()
+        r = subprocess.run([sys.executable, SCRIPT, "reload"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.pane("a")["pane_pid"], before)
+        self.assertEqual(ad.control_pane()["pane_id"], ctl["pane_id"])
+        self.assertNotEqual(ad.control_pane()["pane_pid"], ctl["pane_pid"])
+        self.assertIn("@picking", ad.tmux("list-keys", "-T", "root", "Down"))
+        time.sleep(2)
+        ad.tmux("send-keys", "-t", ctl["pane_id"], "@a still there?", "Enter")
+        self.assertTrue(wait(lambda: "still there?" in self.got("a")))
+        ad.tmux("send-keys", "-t", ctl["pane_id"], "/reload", "Enter")  # and from the prompt itself
+        time.sleep(2)
+        ad.tmux("send-keys", "-t", ctl["pane_id"], "@a and now?", "Enter")
+        self.assertTrue(wait(lambda: "and now?" in self.got("a")))
+        self.assertEqual(self.pane("a")["pane_pid"], before)
+
+    # the main agent
+
+    def test_main_agent_starts_when_spoken_to_and_runs_the_others(self):
+        self.agent("a")
+        self.agent("b")
+        self.console.run("@main ship the login page")
+        main = ad.main_agent()
+        self.assertEqual(main["@agent_name"], "main")
+        args = lambda: read("args.txt")  # it starts where the deck was started
+        self.assertTrue(wait(lambda: "ship the login page" in args()))
+        self.assertIn('"b"', args())
+        self.assertEqual(ad.wopt("@target_name"), "a")  # like any @name with a message
+        self.assertEqual(self.as_agent("main", "send", "b", "build it").returncode, 0)
+        self.assertTrue(wait(lambda: "[from main] build it" in self.got("b") and "send main" in self.got("b")))
+        self.assertEqual(self.as_agent("b", "send", "main", "done").returncode, 0)
+        self.assertTrue(wait(lambda: "[from b] done" in read("got.txt")))
+        self.assertIn("not a teammate", self.as_agent("b", "send", "a", "hi").stderr)
+        self.assertIn("build it", self.as_agent("main", "read", "b").stdout)
+        self.assertNotEqual(self.as_agent("main", "add", "x", "--yolo").returncode, 0)
+        self.console.run("/main")
+        self.assertEqual(ad.wopt("@target_name"), "main")
+        self.assertEqual(len(ad.agents()), 3)
+        ad.clear_deck()
+        ad.restore_deck(1)
+        self.assertEqual(ad.main_agent()["@agent_name"], "main")
+
+    def test_plain_text_in_an_empty_deck_goes_to_the_main_agent(self):
+        self.console.run("what should we build?")
+        self.assertEqual(ad.main_agent()["@agent_name"], "main")
+        self.assertEqual(ad.wopt("@target_name"), "main")
+
     # notifications
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_banners_come_from_our_own_app(self):
+        import plistlib
+        app = ad.banner_app()
+        with open(app + "/Contents/Info.plist", "rb") as f:
+            info = plistlib.load(f)
+        self.assertEqual((info["CFBundleName"], info["CFBundleIdentifier"]), ("agentdeck", "local.agentdeck.banner"))
+        self.assertEqual(subprocess.run(["codesign", "--verify", app]).returncode, 0)
+        made = os.stat(app).st_ino
+        self.assertEqual(os.stat(ad.banner_app()).st_ino, made)  # built once
 
     def test_finish_reports_what_was_done_once_it_is_really_done(self):
         self.agent("a")
